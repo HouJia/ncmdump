@@ -5,6 +5,7 @@ import hashlib
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 from pathlib import Path
 import re
 import shutil
@@ -55,6 +56,14 @@ def music_file(directory):
 
 def tags_of(report):
     return {key.lower(): value for key, value in report["format"].get("tags", {}).items()}
+
+
+def duration_of(report):
+    try:
+        seconds = float(report["format"].get("duration"))
+    except (TypeError, ValueError):
+        return None
+    return seconds if math.isfinite(seconds) and seconds > 0 else None
 
 
 def pictures_of(report):
@@ -302,7 +311,8 @@ class Handler(BaseHTTPRequestHandler):
             report = {"id": identifier, "source_name": only_name, "media": media.name,
                       "format": media.suffix[1:], "tags": tags_of(result), "media_sha256": sha256(media),
                       "source_sha256": sha256(source), "cover": bool(pictures),
-                      "sample_rate": audio[0].get("sample_rate"), "channels": audio[0]["channels"]}
+                      "sample_rate": audio[0].get("sample_rate"), "channels": audio[0]["channels"],
+                      "duration": duration_of(result)}
             (directory / "report.json").write_text(json.dumps(report, ensure_ascii=False))
             self.json_response(201, report)
         except Exception:

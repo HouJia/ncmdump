@@ -2,8 +2,11 @@ import AppKit
 import AVKit
 import Darwin
 import Foundation
+import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
+
+private let productName = "音乐转转"
 
 struct MediaInfo: Decodable {
     let id: String
@@ -12,11 +15,12 @@ struct MediaInfo: Decodable {
     let cover: Bool
     let sampleRate: String?
     let channels: Int
+    let duration: Double?
     let outputName: String?
     let coverPending: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case id, format, tags, cover, channels
+        case id, format, tags, cover, channels, duration
         case sampleRate = "sample_rate", outputName = "output_name", coverPending = "cover_pending"
     }
 }
@@ -115,22 +119,164 @@ struct Track: Identifiable {
     let id = UUID()
     let source: URL
     var info: MediaInfo?
-    var coverFile: URL?
-    var coverImage: NSImage?
+    var replacementCover: CoverReplacement?
+    var coverFile: URL? { replacementCover?.url }
     var output: URL?
     var error: String?
     var selected = true
     var title: String { info?.tags["title"] ?? source.deletingPathExtension().lastPathComponent }
     var artist: String { info?.tags["artist"] ?? "艺人未知" }
-    var status: String {
-        if let error { return error }
-        if output != nil { return info?.coverPending == true ? "已导出 · 待补封面" : "已导出" }
-        if info == nil { return "正在读取" }
-        return info?.cover == true || coverFile != nil ? "可导出" : "待补封面 · 可导出"
+    var canExport: Bool { info != nil && output == nil }
+    var statuses: [TrackStatus] {
+        if error != nil { return [info == nil ? .unreadable : .exportFailed] }
+        guard let info else { return [.reading] }
+        if output != nil {
+            return info.coverPending == true ? [.exported, .coverPending] : [.exported]
+        }
+        return info.cover || coverFile != nil ? [.ready] : [.coverPending, .ready]
+    }
+}
+
+enum TrackStatus: String, Identifiable {
+    case reading = "正在读取"
+    case coverPending = "待补封面"
+    case ready = "可导出"
+    case exported = "已导出"
+    case unreadable = "读取失败"
+    case exportFailed = "导出失败"
+
+    var id: Self { self }
+
+    var tint: Color {
+        switch self {
+        case .reading: .secondary
+        case .coverPending: .orange
+        case .ready, .exported: .green
+        case .unreadable, .exportFailed: .red
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .reading: "hourglass"
+        case .coverPending: "photo"
+        case .ready: "arrow.down"
+        case .exported: "checkmark"
+        case .unreadable, .exportFailed: "exclamationmark"
+        }
+    }
+}
+
+struct TrackStatusLabels: View {
+    let track: Track
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(track.statuses) { status in
+                Label {
+                    Text(status.rawValue).lineLimit(1)
+                } icon: {
+                    Image(systemName: status.symbol).foregroundStyle(status.tint)
+                }
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(Color(nsColor: .labelColor))
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
+                .background {
+                    Capsule().fill(Color(nsColor: .controlBackgroundColor))
+                    Capsule().fill(status.tint.opacity(0.16))
+                }
+                .accessibilityLabel(status.rawValue)
+            }
+        }
+    }
+}
+
+struct CoverReplacement {
+    let url: URL
+    let revision = UUID()
+}
+
+struct ArtworkRequest: Hashable {
+    let url: URL
+    let pixels: Int
+    var revision: UUID? = nil
+
+    var cacheKey: NSString { "\(url.absoluteString)|\(pixels)|\(revision?.uuidString ?? "")" as NSString }
+
+    func read() async throws -> CGImage? {
+        let data: Data
+        if url.isFileURL {
+            data = try await Task.detached { try Data(contentsOf: url, options: .mappedIfSafe) }.value
+        } else {
+            let (body, response) = try await URLSession.shared.data(from: url)
+            try Backend.validate(response, body: body)
+            data = body
+        }
+        return await Task.detached(priority: .userInitiated) {
+            guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+            let options = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: pixels,
+                kCGImageSourceShouldCacheImmediately: true
+            ] as CFDictionary
+            return CGImageSourceCreateThumbnailAtIndex(source, 0, options)
+        }.value
+    }
+}
+
+struct ImportScan {
+    var files: [URL] = []
+    var unsupported = 0
+    var unreadable = 0
+
+    static func scan(_ urls: [URL]) -> Self {
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey]
+        var result = Self()
+        for url in urls {
+            guard let type = try? url.resourceValues(forKeys: keys) else {
+                result.unreadable += 1
+                continue
+            }
+            if type.isDirectory == true {
+                var errors = 0
+                let entries = FileManager.default.enumerator(at: url, includingPropertiesForKeys: Array(keys),
+                    options: [.skipsHiddenFiles, .skipsPackageDescendants]) { _, _ in errors += 1; return true }
+                let music = entries?.compactMap { entry -> URL? in
+                    guard let entry = entry as? URL, entry.pathExtension.lowercased() == "ncm",
+                          (try? entry.resourceValues(forKeys: keys))?.isRegularFile == true else { return nil }
+                    return entry
+                } ?? []
+                result.files += music.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+                result.unreadable += errors + (entries == nil ? 1 : 0)
+            } else if type.isRegularFile == true && url.pathExtension.lowercased() == "ncm" {
+                result.files.append(url)
+            } else {
+                result.unsupported += 1
+            }
+        }
+        return result
+    }
+
+    var warnings: String {
+        var messages: [String] = []
+        if unsupported > 0 { messages.append("\(unsupported) 项格式暂不支持") }
+        if unreadable > 0 { messages.append("\(unreadable) 处无法读取，请检查访问权限") }
+        return messages.isEmpty ? "" : messages.joined(separator: "；") + "。"
     }
 }
 
 @MainActor final class Library: ObservableObject {
+    struct PlayingTrack {
+        let id: Track.ID
+        let title: String
+        let artist: String
+        let duration: Double?
+    }
+
+    static let playbackRates: [Float] = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]
+
     @Published var tracks: [Track] = []
     @Published var selection: Track.ID?
     @Published var target: URL?
@@ -139,12 +285,29 @@ struct Track: Identifiable {
     @Published var coverTarget = false
     @Published var message = ""
     @Published var backend: Backend?
-    @Published var coverCache: [Track.ID: NSImage] = [:]
-    var exportSelection: [Track] { tracks.filter { $0.selected && $0.info != nil && $0.output == nil } }
+    @Published private(set) var exporting: Set<Track.ID> = []
+    @Published private(set) var playing: PlayingTrack?
+    @Published private(set) var isPlaying = false
+    @Published private(set) var playbackRate: Float = 1
+
+    var current: Track? { tracks.first { $0.id == selection } }
+    var exportSelection: [Track] { tracks.filter { $0.selected && $0.canExport } }
     var queueSummary: String { "队列 \(tracks.count) 项 · 已选 \(exportSelection.count) 项" }
+    var hasRemovableTracks: Bool { tracks.contains { !exporting.contains($0.id) } }
+
     let player = AVPlayer()
-    @Published private(set) var playing: Track.ID?
+    private let artworkCache = NSCache<NSString, NSImage>()
     private var quitObserver: NSObjectProtocol?
+    private var playbackObserver: NSKeyValueObservation?
+    private var playbackErrorObserver: NSKeyValueObservation?
+
+    init() {
+        artworkCache.totalCostLimit = 12 * 1024 * 1024
+        artworkCache.countLimit = 200
+        playbackObserver = player.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in self?.refreshPlaybackState() }
+        }
+    }
 
     func start() async {
         do {
@@ -161,96 +324,210 @@ struct Track: Identifiable {
     }
 
     func select(_ id: Track.ID?) {
-        // List may emit nil when a click lands outside a row. Keep the current track.
+        // List reports nil when a click lands below the last row.
         guard let id, selection != id, tracks.contains(where: { $0.id == id }) else { return }
-        player.pause()
-        player.replaceCurrentItem(with: nil)
-        playing = nil
         selection = id
+    }
+
+    func setChecked(_ checked: Bool, for id: Track.ID) {
+        guard let index = tracks.firstIndex(where: { $0.id == id }), tracks[index].canExport else { return }
+        tracks[index].selected = checked
+    }
+
+    func selectAllForExport() {
+        updateExportSelection { _ in true }
+    }
+
+    func invertExportSelection() {
+        updateExportSelection { !$0 }
+    }
+
+    private func updateExportSelection(_ newValue: (Bool) -> Bool) {
+        var updated = tracks
+        for index in updated.indices where updated[index].canExport {
+            updated[index].selected = newValue(updated[index].selected)
+        }
+        tracks = updated
+    }
+
+    func remove(_ id: Track.ID) {
+        guard !exporting.contains(id), let index = tracks.firstIndex(where: { $0.id == id }) else { return }
+        tracks.remove(at: index)
+        if selection == id {
+            selection = tracks.isEmpty ? nil : tracks[min(index, tracks.count - 1)].id
+        }
+    }
+
+    func clearQueue() {
+        tracks.removeAll { !exporting.contains($0.id) }
+        if !tracks.contains(where: { $0.id == selection }) { selection = tracks.first?.id }
+    }
+
+    func artworkRequest(for track: Track, pixels: Int) -> ArtworkRequest? {
+        if let replacement = track.replacementCover {
+            return ArtworkRequest(url: replacement.url, pixels: pixels, revision: replacement.revision)
+        }
+        guard let backend, let info = track.info, info.cover else { return nil }
+        return ArtworkRequest(url: backend.endpoint("tracks/\(info.id)/cover"), pixels: pixels)
+    }
+
+    func artwork(for request: ArtworkRequest) async throws -> NSImage? {
+        if let image = artworkCache.object(forKey: request.cacheKey) { return image }
+        guard let bitmap = try await request.read() else { return nil }
+        try Task.checkCancellation()
+        let image = NSImage(cgImage: bitmap, size: .zero)
+        artworkCache.setObject(image, forKey: request.cacheKey, cost: bitmap.bytesPerRow * bitmap.height)
+        return image
     }
 
     func add(_ urls: [URL]) async {
         guard let backend, !working else { return }
-        let input = urls.filter { $0.pathExtension.lowercased() == "ncm" }
-        let rejected = urls.count - input.count
-        if input.isEmpty { message = "当前仅支持 NCM。其他格式等待对应插件。"; return }
-        let newTracks = input.filter { url in !tracks.contains { $0.source == url } }.map { Track(source: $0) }
+        working = true
+        defer { working = false }
+        message = "正在查找可导入的音乐…"
+        let scan = await Task.detached(priority: .userInitiated) { ImportScan.scan(urls) }.value
+        var known = Set(tracks.map { $0.source.resolvingSymlinksInPath() })
+        let newTracks = scan.files.filter { known.insert($0.resolvingSymlinksInPath()).inserted }.map { Track(source: $0) }
         if newTracks.isEmpty {
-            message = rejected > 0 ? "本次无新增曲目，\(rejected) 项格式暂不支持。" : "这些文件已在队列中。"
+            let status = scan.files.isEmpty ? "未找到可导入的 NCM 文件。" : "这些文件已在队列中。"
+            message = status + scan.warnings
             return
         }
         tracks.append(contentsOf: newTracks)
         if selection == nil { select(newTracks.first?.id) }
         message = "正在检查本次添加的 \(newTracks.count) 项…"
-        working = true
-        defer { working = false }
         for track in newTracks {
-            guard let index = tracks.firstIndex(where: { $0.id == track.id }) else { continue }
+            guard tracks.contains(where: { $0.id == track.id }) else { continue }
             do {
                 let endpoint = backend.endpoint("tracks", query: [.init(name: "name", value: track.source.lastPathComponent)])
                 let info = try await backend.submit(endpoint, file: track.source)
+                guard let index = tracks.firstIndex(where: { $0.id == track.id }) else { continue }
                 tracks[index].info = info
-                if info.cover, let (bytes, _) = try? await URLSession.shared.data(from: backend.endpoint("tracks/\(info.id)/cover")),
-                   let image = NSImage(data: bytes) { coverCache[track.id] = image }
             } catch {
+                guard let index = tracks.firstIndex(where: { $0.id == track.id }) else { continue }
                 tracks[index].error = error.localizedDescription
                 tracks[index].selected = false
             }
         }
-        message = rejected > 0 ? "本次有 \(rejected) 项格式暂不支持。" : ""
+        message = scan.warnings
     }
 
-    func play(_ track: Track) {
-        guard let backend, let info = track.info else { return }
-        if playing != track.id {
-            player.replaceCurrentItem(with: AVPlayerItem(url: backend.endpoint("tracks/\(info.id)/audio")))
-            playing = track.id
+    func play(_ id: Track.ID) {
+        guard let backend, let track = tracks.first(where: { $0.id == id }), let info = track.info else { return }
+        if playing?.id != id {
+            let item = AVPlayerItem(url: backend.endpoint("tracks/\(info.id)/audio"))
+            playbackErrorObserver = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+                Task { @MainActor [weak self, weak item] in
+                    guard let self, let item, self.player.currentItem === item, item.status == .failed else { return }
+                    self.message = item.error?.localizedDescription ?? "试听失败，请重试。"
+                    self.player.replaceCurrentItem(with: nil)
+                    self.playing = nil
+                    self.refreshPlaybackState()
+                }
+            }
+            playing = PlayingTrack(id: id, title: track.title, artist: track.artist, duration: info.duration)
+            player.replaceCurrentItem(with: item)
+        }
+        resumePlayback()
+    }
+
+    func playRow(_ id: Track.ID) {
+        if playing?.id == id && isPlaying {
+            pausePlayback()
+        } else {
+            play(id)
+        }
+    }
+
+    func togglePlayback() {
+        if isPlaying {
+            pausePlayback()
+        } else if playing != nil {
+            resumePlayback()
+        } else if let selection {
+            play(selection)
+        }
+    }
+
+    func setPlaybackRate(_ rate: Float) {
+        guard Self.playbackRates.contains(rate) else { return }
+        playbackRate = rate
+        player.defaultRate = rate
+        if isPlaying { player.rate = rate }
+    }
+
+    private func resumePlayback() {
+        if let duration = player.currentItem?.duration.seconds,
+           duration.isFinite, duration > 0, player.currentTime().seconds >= duration - 0.05 {
+            player.seek(to: .zero)
         }
         player.play()
+        refreshPlaybackState()
+    }
+
+    private func pausePlayback() {
+        player.pause()
+        refreshPlaybackState()
+    }
+
+    private func refreshPlaybackState() {
+        let active = player.timeControlStatus != .paused
+        if isPlaying != active { isPlaying = active }
     }
 
     func setCover(_ file: URL, for id: Track.ID) async {
-        guard let index = tracks.firstIndex(where: { $0.id == id }) else { return }
+        guard !exporting.contains(id), tracks.contains(where: { $0.id == id }) else { return }
         do {
-            let image = try await Task.detached {
-                let ext = file.pathExtension.lowercased()
-                let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-                guard ["jpg", "jpeg", "png"].contains(ext), size <= 16 * 1024 * 1024,
-                      let image = NSImage(contentsOf: file) else {
-                    throw NoticeError(message: "封面需为不超过 16 MB 的 JPEG 或 PNG。")
-                }
-                return image
-            }.value
-            tracks[index].coverImage = image
-            tracks[index].coverFile = file
+            let cover = CoverReplacement(url: file)
+            let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+            let request = ArtworkRequest(url: file, pixels: 480, revision: cover.revision)
+            guard ["jpg", "jpeg", "png"].contains(file.pathExtension.lowercased()), size > 0, size <= 16 * 1024 * 1024,
+                  try await artwork(for: request) != nil else {
+                throw NoticeError(message: "封面需为不超过 16 MB 的 JPEG 或 PNG。")
+            }
+            guard !exporting.contains(id), let index = tracks.firstIndex(where: { $0.id == id }) else { return }
+            tracks[index].replacementCover = cover
             message = "封面已预览，导出时写入。"
         } catch { message = error.localizedDescription }
     }
 
+    func resetCover(for id: Track.ID) {
+        guard !exporting.contains(id), let index = tracks.firstIndex(where: { $0.id == id }) else { return }
+        tracks[index].replacementCover = nil
+    }
+
     func exportSelected() async {
         guard let backend, !working else { return }
-        let ids = exportSelection.map(\.id)
+        let batch = exportSelection
+        let outputDirectory = target
         working = true
-        defer { working = false }
+        exporting = Set(batch.map(\.id))
+        defer { working = false; exporting.removeAll() }
         var count = 0
-        for id in ids {
-            guard let index = tracks.firstIndex(where: { $0.id == id }), let info = tracks[index].info else { continue }
-            let track = tracks[index]
+        for track in batch {
+            defer { exporting.remove(track.id) }
+            guard let info = track.info else { continue }
             do {
                 let endpoint = backend.endpoint("tracks/\(info.id)/export", query: [
                     .init(name: "name", value: track.source.deletingPathExtension().lastPathComponent),
                     .init(name: "cover", value: track.coverFile == nil ? "0" : "1")
                 ])
                 let result = try await backend.submit(endpoint, file: track.coverFile)
-                let directory = target ?? track.source.deletingLastPathComponent()
-                tracks[index].output = try await backend.download("tracks/\(info.id)/export", to: directory,
+                let directory = outputDirectory ?? track.source.deletingLastPathComponent()
+                let output = try await backend.download("tracks/\(info.id)/export", to: directory,
                     name: result.outputName ?? "\(track.title).\(info.format)")
+                guard let index = tracks.firstIndex(where: { $0.id == track.id }) else { continue }
+                tracks[index].output = output
                 tracks[index].info = result
                 tracks[index].error = nil
                 count += 1
-            } catch { tracks[index].error = error.localizedDescription }
+            } catch {
+                if let index = tracks.firstIndex(where: { $0.id == track.id }) {
+                    tracks[index].error = error.localizedDescription
+                }
+            }
         }
-        message = "已导出 \(count) / \(ids.count) 项。"
+        message = "已导出 \(count) / \(batch.count) 项。"
     }
 
     func archive(_ track: Track) async {
@@ -263,49 +540,238 @@ struct Track: Identifiable {
     }
 }
 
-struct AudioControls: View {
-    let player: AVPlayer
+func timeLabel(_ seconds: Double?, milliseconds: Bool = false) -> String {
+    guard let seconds, seconds.isFinite, seconds >= 0, seconds < Double(Int.max / 1000) else { return "—" }
+    if milliseconds {
+        let total = Int((seconds * 1000).rounded())
+        return String(format: "%lld:%02lld.%03lld", total / 60_000, total / 1_000 % 60, total % 1000)
+    }
+    let whole = Int(seconds)
+    return String(format: "%lld:%02lld", whole / 60, whole % 60)
+}
 
-    private func timeLabel(_ seconds: Double) -> String {
-        let whole = seconds.isFinite ? Int(max(0, seconds)) : 0
-        return String(format: "%d:%02d", whole / 60, whole % 60)
+struct TimelineHover: Equatable {
+    let x: CGFloat
+    let seconds: Double
+
+    init?(x: CGFloat, rail: CGRect, duration: Double) {
+        guard rail.width > 0, duration.isFinite, duration > 0 else { return nil }
+        self.x = min(rail.maxX, max(rail.minX, x))
+        seconds = Double((self.x - rail.minX) / rail.width) * duration
+    }
+}
+
+final class TrackingSlider: NSSlider {
+    var onHover: ((TimelineHover?) -> Void)?
+    var onDrag: ((Double) -> Void)?
+    var onSeek: ((Double) -> Void)?
+    private var hoverTracking: NSTrackingArea?
+    private(set) var isScrubbing = false
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        window?.acceptsMouseMovedEvents = true
     }
 
-    var body: some View {
-        TimelineView(.periodic(from: .now, by: 0.25)) { _ in
-            let duration = player.currentItem?.duration.seconds ?? 0
-            let canSeek = duration.isFinite && duration > 0
-            let now = player.currentTime().seconds
-            let isPaused = player.timeControlStatus == .paused
-            HStack(spacing: 10) {
-                Button {
-                    if isPaused {
-                        if canSeek && now >= duration - 0.1 { player.seek(to: .zero) }
-                        player.play()
-                    } else {
-                        player.pause()
-                    }
-                } label: {
-                    Image(systemName: isPaused ? "play.fill" : "pause.fill")
-                        .frame(width: 18)
-                }
-                .accessibilityLabel(isPaused ? "播放" : "暂停")
-                Text(timeLabel(now)).monospacedDigit()
-                Slider(value: Binding(get: {
-                    guard now.isFinite, canSeek else { return 0 }
-                    return min(duration, max(0, now))
-                }, set: { seconds in
-                    player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600))
-                }), in: 0...(canSeek ? duration : 1))
-                .disabled(!canSeek)
-                .accessibilityLabel("试听进度")
-                Text(canSeek ? timeLabel(duration) : "–:––").monospacedDigit()
-            }
-            .font(.caption)
-            .padding(.vertical, 8)
-            .padding(.horizontal, 10)
-            .background(.quaternary, in: RoundedRectangle(cornerRadius: 9))
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTracking { removeTrackingArea(hoverTracking) }
+        let tracking = NSTrackingArea(rect: .zero, options: [.inVisibleRect, .activeInKeyWindow,
+            .mouseEnteredAndExited, .mouseMoved], owner: self, userInfo: nil)
+        addTrackingArea(tracking)
+        hoverTracking = tracking
+    }
+
+    private func previewPosition(_ event: NSEvent) {
+        guard isEnabled, let sliderCell = cell as? NSSliderCell else { return }
+        let position = convert(event.locationInWindow, from: nil)
+        let rail = sliderCell.barRect(flipped: isFlipped)
+        onHover?(TimelineHover(x: position.x, rail: rail, duration: maxValue))
+    }
+
+    override func mouseEntered(with event: NSEvent) { previewPosition(event) }
+    override func mouseMoved(with event: NSEvent) { previewPosition(event) }
+    override func mouseExited(with event: NSEvent) { onHover?(nil) }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
+        isScrubbing = true
+        super.mouseDown(with: event)
+        isScrubbing = false
+        onSeek?(doubleValue)
+    }
+
+    @objc func updateValue() {
+        if isScrubbing {
+            onDrag?(doubleValue)
+        } else {
+            onSeek?(doubleValue)
         }
+    }
+}
+
+struct TimelineSlider: NSViewRepresentable {
+    let elapsed: Double
+    let duration: Double
+    let onHover: (TimelineHover?) -> Void
+    let onDrag: (Double) -> Void
+    let onSeek: (Double) -> Void
+
+    func makeNSView(context: Context) -> TrackingSlider {
+        let slider = TrackingSlider()
+        slider.controlSize = .small
+        slider.isContinuous = true
+        slider.minValue = 0
+        slider.target = slider
+        slider.action = #selector(TrackingSlider.updateValue)
+        slider.setAccessibilityLabel("试听进度")
+        return slider
+    }
+
+    func updateNSView(_ slider: TrackingSlider, context: Context) {
+        slider.onHover = onHover
+        slider.onDrag = onDrag
+        slider.onSeek = onSeek
+        slider.isEnabled = duration > 0
+        slider.maxValue = duration > 0 ? duration : 1
+        if !slider.isScrubbing { slider.doubleValue = min(slider.maxValue, max(0, elapsed)) }
+    }
+}
+
+func rateLabel(_ rate: Float) -> String { "\(String(format: "%g", rate))×" }
+
+struct ArtworkView<Placeholder: View>: View {
+    let library: Library
+    let request: ArtworkRequest?
+    var square = false
+    @ViewBuilder let placeholder: () -> Placeholder
+    private var loaded = SwiftUI.State<(request: ArtworkRequest, image: NSImage)?>(wrappedValue: nil)
+
+    var body: some View {
+        ZStack {
+            if let loaded = loaded.wrappedValue, loaded.request == request {
+                let image = Image(nsImage: loaded.image).resizable()
+                if square { image.scaledToFill() } else { image.scaledToFit() }
+            } else {
+                placeholder()
+            }
+        }
+        .clipped()
+        .task(id: request) {
+            loaded.wrappedValue = nil
+            guard let request, let image = try? await library.artwork(for: request), !Task.isCancelled else { return }
+            loaded.wrappedValue = (request, image)
+        }
+    }
+}
+
+struct AudioControls: View {
+    @ObservedObject var library: Library
+    private var scrubPosition = SwiftUI.State<Double?>(wrappedValue: nil)
+    private var hover = SwiftUI.State<TimelineHover?>(wrappedValue: nil)
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Button {
+                library.togglePlayback()
+            } label: {
+                Image(systemName: library.isPlaying ? "pause.fill" : "play.fill")
+                    .frame(width: 24)
+            }
+            .disabled(library.playing == nil && library.current?.info == nil)
+            .accessibilityLabel(library.isPlaying ? "暂停试听" : "播放试听")
+            .help(library.isPlaying ? "暂停试听" : "播放试听")
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(library.playing?.title ?? "试听")
+                    .font(.callout.weight(library.playing == nil ? .regular : .semibold))
+                    .foregroundStyle(library.playing == nil ? .secondary : .primary)
+                    .lineLimit(1)
+                if let playing = library.playing {
+                    Text(playing.artist).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+            .frame(maxWidth: 140, alignment: .leading)
+            .fixedSize(horizontal: true, vertical: false)
+            .help(library.playing.map { "\($0.title) · \($0.artist)" } ?? "选择一首曲目试听")
+            .accessibilityIdentifier("playing-track-title")
+
+            TimelineView(.periodic(from: .now, by: 0.25)) { _ in
+                let assetDuration = library.player.currentItem?.duration.seconds
+                let availableDuration = assetDuration.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+                let duration = availableDuration ?? library.playing?.duration
+                let now = library.player.currentTime().seconds
+                progress(availableDuration ?? 0, now: now, duration: duration)
+            }
+            rateControl
+        }
+        .padding(.horizontal, 15)
+        .padding(.vertical, 9)
+        .onChange(of: library.playing?.id) { _, _ in
+            scrubPosition.wrappedValue = nil
+            hover.wrappedValue = nil
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("全局试听播放条")
+    }
+
+    private func progress(_ seekableDuration: Double, now: Double, duration: Double?) -> some View {
+        let elapsed = scrubPosition.wrappedValue ?? (now.isFinite && now >= 0 ? now : 0)
+        return HStack(spacing: 8) {
+            Text(timeLabel(elapsed)).frame(width: 34, alignment: .trailing)
+            TimelineSlider(elapsed: elapsed, duration: seekableDuration, onHover: { value in
+                hover.wrappedValue = value
+            }, onDrag: { seconds in
+                scrubPosition.wrappedValue = seconds
+            }, onSeek: { seconds in
+                library.player.seek(to: CMTime(seconds: seconds, preferredTimescale: 1000))
+                scrubPosition.wrappedValue = nil
+            })
+            .frame(minWidth: 160, maxWidth: .infinity)
+            .frame(height: 20)
+            .overlay(alignment: .topLeading) {
+                if let hover = hover.wrappedValue {
+                    GeometryReader { geometry in
+                        Text(timeLabel(hover.seconds, milliseconds: true))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 4)
+                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 5))
+                            .fixedSize()
+                            .position(x: min(geometry.size.width - 39, max(39, hover.x)), y: -10)
+                            .accessibilityHidden(true)
+                    }
+                    .allowsHitTesting(false)
+                }
+            }
+            Text(timeLabel(duration)).frame(width: 36, alignment: .leading)
+        }
+        .font(.caption.monospacedDigit())
+        .foregroundStyle(.secondary)
+    }
+
+    private var rateControl: some View {
+        Menu {
+            ForEach(Library.playbackRates, id: \.self) { rate in
+                Button {
+                    library.setPlaybackRate(rate)
+                } label: {
+                    if rate == library.playbackRate {
+                        Label(rateLabel(rate), systemImage: "checkmark")
+                    } else {
+                        Text(rateLabel(rate))
+                    }
+                }
+            }
+        } label: {
+            Text(rateLabel(library.playbackRate)).monospacedDigit()
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("播放速度")
+        .accessibilityLabel("播放速度")
+        .accessibilityValue(rateLabel(library.playbackRate))
     }
 }
 
@@ -330,50 +796,22 @@ func droppedURLs(_ providers: [NSItemProvider], completion: @escaping ([URL]) ->
 struct Workbench: View {
     @StateObject var library = Library()
 
-    var current: Track? { library.tracks.first { $0.id == library.selection } }
+    private var aboutOpen = SwiftUI.State<Bool>(wrappedValue: false)
 
     var body: some View {
         VStack(spacing: 0) {
-            HSplitView {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("导出队列").font(.largeTitle.bold())
-                    Button("添加文件", systemImage: "plus") {
-                        let panel = NSOpenPanel()
-                        panel.allowsMultipleSelection = true
-                        if panel.runModal() == .OK { Task { await library.add(panel.urls) } }
-                    }.disabled(library.backend == nil || library.working).keyboardShortcut("o")
-                    if library.tracks.isEmpty {
-                        Spacer()
-                        Text("拖拽 NCM 文件到此处").font(.title3).foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity)
-                        Spacer()
-                    } else {
-                        List(selection: Binding(get: { library.selection }, set: { library.select($0) })) {
-                            ForEach($library.tracks) { $track in
-                                HStack(spacing: 8) {
-                                    Toggle("选中 \(track.title)", isOn: $track.selected)
-                                        .toggleStyle(.checkbox).labelsHidden().disabled(track.info == nil || track.output != nil)
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(track.title).lineLimit(1).fontWeight(.medium)
-                                        Text(track.status).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                                    }
-                                }.tag(track.id)
-                            }
-                        }
+            if library.tracks.isEmpty {
+                emptyQueue
+            } else {
+                HSplitView {
+                    queue
+                    if let track = library.current {
+                        detail(track)
                     }
                 }
-                .padding(20).frame(minWidth: 280)
-                .background(library.queueTarget ? Color.accentColor.opacity(0.10) : Color.clear)
-                .onDrop(of: [.fileURL], isTargeted: $library.queueTarget) { providers in
-                    droppedURLs(providers) { files in Task { await library.add(files) } }
-                }
-                if let track = current {
-                    detail(track)
-                } else {
-                    Text("选择一首歌查看封面与试听").foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity).frame(minWidth: 270)
-                }
             }
+            Divider()
+            AudioControls(library: library)
             Divider()
             HStack {
                 Button(library.target?.lastPathComponent ?? "与源文件同目录") {
@@ -394,25 +832,179 @@ struct Workbench: View {
                     .disabled(library.working || library.exportSelection.isEmpty)
             }.padding(15)
         }
-        .frame(minWidth: 710, minHeight: 540)
+        .frame(minWidth: 750, minHeight: 540)
+        .toolbar {
+            ToolbarItem {
+                Button("关于", systemImage: "info.circle") { aboutOpen.wrappedValue.toggle() }
+                    .help("关于音乐转转与项目源码")
+                    .popover(isPresented: aboutOpen.projectedValue, arrowEdge: .bottom) { ProjectAbout() }
+            }
+        }
         .task { if library.backend == nil { await library.start() } }
+    }
+
+    private func chooseInputs() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = true
+        panel.prompt = "导入"
+        panel.message = "选择音乐文件或文件夹。选择文件夹会查找其中及子文件夹内的 NCM。"
+        if panel.runModal() == .OK { Task { await library.add(panel.urls) } }
+    }
+
+    private func acceptInputs(_ providers: [NSItemProvider]) -> Bool {
+        droppedURLs(providers) { urls in Task { await library.add(urls) } }
+    }
+
+    private var emptyQueue: some View {
+        Button(action: chooseInputs) {
+            VStack(spacing: 10) {
+                Image(systemName: "tray.and.arrow.down")
+                    .font(.system(size: 32, weight: .medium))
+                    .foregroundStyle(Color.accentColor)
+                    .accessibilityHidden(true)
+                Text(library.queueTarget ? "松开即可导入" : "将音乐文件或文件夹拖到这里")
+                    .font(.title3.weight(.semibold))
+                Text("或点击选择").foregroundStyle(Color.accentColor).font(.callout)
+            }
+            .frame(width: 375, height: 160)
+            .background(.quaternary.opacity(library.queueTarget ? 1 : 0.5), in: RoundedRectangle(cornerRadius: 16))
+            .overlay {
+                RoundedRectangle(cornerRadius: 16)
+                    .strokeBorder(library.queueTarget ? Color.accentColor : Color.secondary.opacity(0.45),
+                                  style: StrokeStyle(lineWidth: 1, dash: [6, 5]))
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("添加音乐文件或文件夹")
+        .accessibilityHint("也可将文件或文件夹拖到这里")
+        .disabled(library.backend == nil || library.working)
+        .keyboardShortcut("o")
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+        .contentShape(Rectangle())
+        .onDrop(of: [.fileURL], isTargeted: $library.queueTarget, perform: acceptInputs)
+    }
+
+    private var queue: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("导出队列").font(.largeTitle.bold())
+            HStack(spacing: 8) {
+                Button("添加", systemImage: "plus") { chooseInputs() }
+                    .help("添加文件或文件夹")
+                    .accessibilityLabel("添加文件或文件夹")
+                    .disabled(library.backend == nil || library.working)
+                    .keyboardShortcut("o")
+                Spacer()
+                Button("全选") { library.selectAllForExport() }
+                    .disabled(!library.tracks.contains(where: { $0.canExport && !$0.selected }))
+                    .help("勾选全部可导出的曲目")
+                Button("反选") { library.invertExportSelection() }
+                    .disabled(!library.tracks.contains(where: \.canExport))
+                    .help("反转可导出曲目的勾选")
+                Menu {
+                    Button("清空队列") { library.clearQueue() }
+                        .disabled(!library.hasRemovableTracks)
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .disabled(library.tracks.isEmpty)
+                .help("队列操作")
+                .accessibilityLabel("队列操作")
+            }
+            List(selection: Binding(get: { library.selection }, set: { library.select($0) })) {
+                ForEach(library.tracks) { track in
+                    queueRow(track).tag(track.id)
+                }
+            }
+        }
+        .padding(20).frame(minWidth: 330)
+        .background(library.queueTarget ? Color.accentColor.opacity(0.10) : Color.clear)
+        .onDrop(of: [.fileURL], isTargeted: $library.queueTarget, perform: acceptInputs)
+    }
+
+    private func queueRow(_ track: Track) -> some View {
+        let audible = library.playing?.id == track.id && library.isPlaying
+        return HStack(spacing: 8) {
+            Toggle("勾选 \(track.title) 用于导出", isOn: Binding(
+                get: { track.selected },
+                set: { library.setChecked($0, for: track.id) }
+            ))
+            .toggleStyle(.checkbox).labelsHidden().disabled(!track.canExport)
+            HStack(spacing: 9) {
+                ArtworkView(library: library, request: library.artworkRequest(for: track, pixels: 88), square: true) {
+                    RoundedRectangle(cornerRadius: 6).fill(.quaternary).overlay {
+                        Image(systemName: "music.note").foregroundStyle(.secondary)
+                    }
+                }
+                .frame(width: 36, height: 36)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(track.title).fontWeight(.medium).lineLimit(1)
+                    if track.info != nil {
+                        Text(track.artist).foregroundStyle(.secondary).font(.caption).lineLimit(1)
+                    }
+                    TrackStatusLabels(track: track)
+                        .help(track.error ?? "")
+
+                }
+                Spacer(minLength: 0)
+                Text(timeLabel(track.info?.duration))
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    .accessibilityLabel("时长 \(timeLabel(track.info?.duration))")
+            }
+            .contentShape(Rectangle())
+            .simultaneousGesture(TapGesture(count: 2).onEnded {
+                library.select(track.id)
+                library.play(track.id)
+            })
+            .help(track.source.lastPathComponent)
+
+            Button {
+                library.playRow(track.id)
+            } label: {
+                Image(systemName: audible ? "pause.fill" : "play.fill")
+                    .font(.caption.weight(.semibold))
+                    .frame(width: 22, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .disabled(track.info == nil)
+            .help(audible ? "暂停试听" : "试听此曲")
+            .accessibilityLabel((audible ? "暂停 " : "试听 ") + track.title + " · " + track.artist)
+        }
+        .padding(.vertical, 2)
+        .accessibilityAction(named: Text(audible ? "暂停试听" : "试听此曲")) {
+            if track.info != nil { library.playRow(track.id) }
+        }
+        .contextMenu {
+            Button("移出队列") { library.remove(track.id) }
+                .disabled(library.exporting.contains(track.id))
+        }
     }
 
     func detail(_ track: Track) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 14).fill(Color.accentColor.opacity(library.coverTarget ? 0.2 : 0.1))
-                    if let image = track.coverImage ?? library.coverCache[track.id] {
-                        Image(nsImage: image).resizable().scaledToFit().clipShape(RoundedRectangle(cornerRadius: 12))
-                    } else {
-                        VStack(spacing: 9) {
-                            Image(systemName: "photo").font(.largeTitle)
-                            Text("拖入封面图片")
-                        }.foregroundStyle(.secondary)
-                    }
+                ArtworkView(library: library, request: library.artworkRequest(for: track, pixels: 480)) {
+                    RoundedRectangle(cornerRadius: 14)
+                        .fill(Color.accentColor.opacity(library.coverTarget ? 0.2 : 0.1))
+                        .overlay {
+                            VStack(spacing: 9) {
+                                Image(systemName: "photo").font(.largeTitle)
+                                Text("拖入封面图片")
+                            }.foregroundStyle(.secondary)
+                        }
                 }
                 .frame(maxWidth: .infinity).frame(height: 205)
+                .background(Color.accentColor.opacity(library.coverTarget ? 0.2 : 0.08),
+                            in: RoundedRectangle(cornerRadius: 14))
+                .clipShape(RoundedRectangle(cornerRadius: 14))
                 .onDrop(of: [.fileURL], isTargeted: $library.coverTarget) { providers in
                     droppedURLs(providers) { urls in
                         if let image = urls.first { Task { await library.setCover(image, for: track.id) } }
@@ -425,22 +1017,21 @@ struct Workbench: View {
                         if panel.runModal() == .OK, let url = panel.url { Task { await library.setCover(url, for: track.id) } }
                     }
                     if track.coverFile != nil {
-                        Button("撤销换图") {
-                            if let i = library.tracks.firstIndex(where: { $0.id == track.id }) {
-                                library.tracks[i].coverFile = nil; library.tracks[i].coverImage = nil
-                            }
-                        }
+                        Button("撤销换图") { library.resetCover(for: track.id) }
                     }
                 }
+                .disabled(library.exporting.contains(track.id))
                 Text(track.title).font(.title2.bold()).textSelection(.enabled)
+                TrackStatusLabels(track: track)
+                if let error = track.error {
+                    Text(error).foregroundStyle(.secondary).font(.caption).textSelection(.enabled)
+                }
                 if let info = track.info {
                     Text(track.artist + " · " + (info.tags["album"] ?? "专辑未知")).foregroundStyle(.secondary)
                     Text("\(info.format.uppercased()) · \(info.sampleRate ?? "—") Hz · \(info.channels) 声道").font(.caption)
-                    if library.playing == track.id {
-                        AudioControls(player: library.player)
-                    } else {
-                        Button("试听", systemImage: "play.fill") { library.play(track) }
-                    }
+                    Text(track.source.lastPathComponent).font(.caption).foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                    Button("试听此曲", systemImage: "play.fill") { library.play(track.id) }
                     if let output = track.output {
                         HStack {
                             Button("在 Finder 显示") { NSWorkspace.shared.activateFileViewerSelecting([output]) }
@@ -453,9 +1044,64 @@ struct Workbench: View {
     }
 }
 
+struct ProjectAbout: View {
+    private let contact = "g.io8oi@gmail.com"
+    private let repository = URL(string: "https://github.com/HouJia/ncmdump")!
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(productName).font(.title3.bold())
+                Spacer()
+                if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
+                    Text(version).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+            }
+            Text("音乐格式转换与批量导出").font(.callout).foregroundStyle(.secondary)
+            Divider()
+            HStack(spacing: 9) {
+                if let avatar = bundledImage("author-avatar") {
+                    Image(nsImage: avatar).resizable().scaledToFill()
+                        .frame(width: 32, height: 32).clipShape(Circle()).accessibilityHidden(true)
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Jace").font(.callout.weight(.semibold))
+                    Link(contact, destination: URL(string: "mailto:" + contact)!)
+                        .font(.caption).help("通过邮件联系")
+                }
+                Spacer(minLength: 16)
+                Link(destination: repository) {
+                    HStack(spacing: 6) {
+                        if let mark = bundledImage("github-mark") {
+                            Image(nsImage: mark).renderingMode(.template).resizable().scaledToFit()
+                                .frame(width: 14, height: 14).accessibilityHidden(true)
+                        }
+                        Text("GitHub").font(.callout)
+                    }
+                    .foregroundStyle(Color(nsColor: .labelColor))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+                }
+                .help("在 GitHub 查看项目源码")
+                .accessibilityLabel("GitHub 项目源码")
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("作者与联系")
+        }
+        .padding(18)
+        .frame(width: 330)
+    }
+
+    private func bundledImage(_ name: String) -> NSImage? {
+        guard let url = Bundle.main.url(forResource: name, withExtension: "png") else { return nil }
+        return NSImage(contentsOf: url)
+    }
+}
+
 struct DesktopApp: App {
     var body: some Scene {
-        WindowGroup("媒体导出") { Workbench() }.defaultSize(width: 880, height: 650)
+        WindowGroup(productName) { Workbench() }.defaultSize(width: 880, height: 650)
     }
 }
 
@@ -463,6 +1109,29 @@ struct DesktopApp: App {
     let backend = try Backend.start()
     defer { backend.process.terminate(); backend.process.waitUntilExit() }
     let folder = URL(fileURLWithPath: files[0], isDirectory: true)
+    let rail = CGRect(x: 10, y: 0, width: 200, height: 4)
+    guard let hover = TimelineHover(x: 70, rail: rail, duration: 226.24),
+          timeLabel(hover.seconds, milliseconds: true) == "1:07.872",
+          TimelineHover(x: -2, rail: rail, duration: 226.24)?.seconds == 0,
+          TimelineHover(x: 250, rail: rail, duration: 226.24)?.seconds == 226.24,
+          TimelineHover(x: 70, rail: rail, duration: 0) == nil else {
+        throw NoticeError(message: "悬停时间的毫秒映射或边界不正确。")
+    }
+    let testTree = folder.appendingPathComponent("导入目录测试", isDirectory: true)
+    let child = testTree.appendingPathComponent("子目录", isDirectory: true)
+    try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: testTree) }
+    let nested = child.appendingPathComponent("递归测试.NCM")
+    try FileManager.default.copyItem(at: URL(fileURLWithPath: files[1]), to: nested)
+    try Data("歌词".utf8).write(to: child.appendingPathComponent("递归测试.lrc"))
+    try Data().write(to: testTree.appendingPathComponent(".忽略.ncm"))
+    let folderLibrary = Library()
+    folderLibrary.backend = backend
+    await folderLibrary.add([testTree, nested])
+    guard folderLibrary.tracks.count == 1, folderLibrary.tracks.first?.info != nil else {
+        throw NoticeError(message: "未正确导入子目录中的曲目或去除重复文件。")
+    }
+    print("文件夹递归导入、忽略歌词和隐藏文件、去重及毫秒映射：通过")
     var inspected: [Track] = []
     for name in files.dropFirst() {
         let input = URL(fileURLWithPath: name)
@@ -486,21 +1155,42 @@ struct DesktopApp: App {
         let first = inspected[0]
         let second = inspected[1]
         library.select(first.id)
-        library.play(first)
+        library.togglePlayback()
         guard let playingItem = library.player.currentItem else {
-            throw NoticeError(message: "试听未准备。")
+            throw NoticeError(message: "全局试听未准备。")
         }
         library.select(nil)
         library.select(first.id)
-        guard library.selection == first.id, library.playing == first.id,
-              library.player.currentItem === playingItem else {
-            throw NoticeError(message: "空白选中或点击同一首导致试听被重置。")
-        }
         library.select(second.id)
-        guard library.selection == second.id, library.playing == nil, library.player.currentItem == nil else {
-            throw NoticeError(message: "切换曲目后旧试听未停止。")
+        guard library.selection == second.id, library.playing?.id == first.id,
+              library.player.currentItem === playingItem else {
+            throw NoticeError(message: "浏览队列时重置了试听。")
         }
-        print("空白及同曲保持试听，换曲停止旧试听")
+        library.playRow(second.id)
+        guard let secondItem = library.player.currentItem, secondItem !== playingItem,
+              library.playing?.id == second.id else {
+            throw NoticeError(message: "行内试听未切换。")
+        }
+        library.setPlaybackRate(1.5)
+        guard library.player.defaultRate == 1.5, library.playbackRate == 1.5 else {
+            throw NoticeError(message: "倍速没有同步给播放器。")
+        }
+        library.togglePlayback()
+        guard !library.isPlaying else { throw NoticeError(message: "暂停未生效。") }
+        library.setPlaybackRate(0.75)
+        guard !library.isPlaying, library.player.rate == 0 else {
+            throw NoticeError(message: "暂停时改变倍速触发了播放。")
+        }
+        library.togglePlayback()
+        library.remove(second.id)
+        library.clearQueue()
+        guard library.tracks.isEmpty, library.selection == nil, library.playing?.id == second.id,
+              library.player.currentItem === secondItem,
+              inspected.allSatisfy({ FileManager.default.fileExists(atPath: $0.source.path) }) else {
+            throw NoticeError(message: "移除或清空破坏了试听或源文件。")
+        }
+        library.togglePlayback()
+        print("浏览不打断、行内切歌、倍速、暂停和移除保留试听：通过")
     }
     if inspected.count >= 3 {
         let library = Library()
@@ -511,11 +1201,25 @@ struct DesktopApp: App {
               library.exportSelection.count == 3, library.message.isEmpty else {
             throw NoticeError(message: "分批导入的队列与可导出计数不一致。")
         }
-        library.tracks[0].selected = false
+        library.setChecked(false, for: library.tracks[0].id)
         guard library.queueSummary == "队列 3 项 · 已选 2 项" else {
             throw NoticeError(message: "取消勾选后没有更新选中数。")
         }
-        print("分批加入 2+1：队列 3 项、已选 3 项；取消一项后已选 2 项")
+        library.invertExportSelection()
+        guard library.exportSelection.map(\.id) == [library.tracks[0].id] else {
+            throw NoticeError(message: "反选后没有只选中原先未勾选的曲目。")
+        }
+        library.selectAllForExport()
+        guard library.exportSelection.count == 3, library.tracks.allSatisfy({ ($0.info?.duration ?? 0) > 0 }) else {
+            throw NoticeError(message: "全选或时长不正确。")
+        }
+        if let covered = library.tracks.first(where: { $0.info?.cover == true }),
+           let request = library.artworkRequest(for: covered, pixels: 88) {
+            guard let image = try await library.artwork(for: request), image.size.width <= 88, image.size.height <= 88 else {
+                throw NoticeError(message: "封面缩略图无效。")
+            }
+        }
+        print("分批加入 2+1、全选、反选、时长和封面缩略图：通过")
     }
 }
 

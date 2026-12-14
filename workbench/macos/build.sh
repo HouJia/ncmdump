@@ -12,17 +12,18 @@ upstream=$(cd -- "$(dirname -- "$1")" && pwd)
 if [[ -f "$upstream/LICENSE.txt" ]]; then cp "$upstream/LICENSE.txt" "$app/Contents/Resources/"; fi
 if [[ -d "$upstream/licenses" ]]; then cp -R "$upstream/licenses" "$app/Contents/Resources/"; fi
 cp "$source_dir/../server.py" "$source_dir/../index.html" "$app/Contents/Resources/"
+cp "$source_dir/assets/github-mark.png" "$source_dir/assets/author-avatar.png" "$source_dir/assets/OCTICONS-LICENSE" "$app/Contents/Resources/"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>com.hjs.media-workbench</string>
-<key>CFBundleName</key><string>媒体导出</string>
-<key>CFBundleDisplayName</key><string>媒体导出</string>
+<key>CFBundleName</key><string>音乐转转</string>
+<key>CFBundleDisplayName</key><string>音乐转转</string>
 <key>CFBundleExecutable</key><string>MediaWorkbench</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleVersion</key><string>3</string>
-<key>CFBundleShortVersionString</key><string>0.1.2</string>
+<key>CFBundleVersion</key><string>4</string>
+<key>CFBundleShortVersionString</key><string>0.1.3</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
 <key>NSHighResolutionCapable</key><true/>
