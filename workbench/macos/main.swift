@@ -6,7 +6,7 @@ import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
 
-private let productName = "音乐转转"
+private let productName = "音乐文件转换"
 
 struct MediaInfo: Decodable {
     let id: String
@@ -297,6 +297,7 @@ struct ImportScan {
 
     let player = AVPlayer()
     private let artworkCache = NSCache<NSString, NSImage>()
+    private var queueRevision = 0
     private var quitObserver: NSObjectProtocol?
     private var playbackObserver: NSKeyValueObservation?
     private var playbackErrorObserver: NSKeyValueObservation?
@@ -359,8 +360,17 @@ struct ImportScan {
     }
 
     func clearQueue() {
+        queueRevision += 1
         tracks.removeAll { !exporting.contains($0.id) }
-        if !tracks.contains(where: { $0.id == selection }) { selection = tracks.first?.id }
+        selection = tracks.first?.id
+        message = tracks.isEmpty ? "" : "等待正在导出的 \(tracks.count) 项完成…"
+        target = nil
+        playbackErrorObserver = nil
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        playing = nil
+        refreshPlaybackState()
+        setPlaybackRate(1)
     }
 
     func artworkRequest(for track: Track, pixels: Int) -> ArtworkRequest? {
@@ -383,9 +393,11 @@ struct ImportScan {
     func add(_ urls: [URL]) async {
         guard let backend, !working else { return }
         working = true
+        let revision = queueRevision
         defer { working = false }
         message = "正在查找可导入的音乐…"
         let scan = await Task.detached(priority: .userInitiated) { ImportScan.scan(urls) }.value
+        guard revision == queueRevision else { return }
         var known = Set(tracks.map { $0.source.resolvingSymlinksInPath() })
         let newTracks = scan.files.filter { known.insert($0.resolvingSymlinksInPath()).inserted }.map { Track(source: $0) }
         if newTracks.isEmpty {
@@ -397,6 +409,7 @@ struct ImportScan {
         if selection == nil { select(newTracks.first?.id) }
         message = "正在检查本次添加的 \(newTracks.count) 项…"
         for track in newTracks {
+            guard revision == queueRevision else { return }
             guard tracks.contains(where: { $0.id == track.id }) else { continue }
             do {
                 let endpoint = backend.endpoint("tracks", query: [.init(name: "name", value: track.source.lastPathComponent)])
@@ -409,7 +422,7 @@ struct ImportScan {
                 tracks[index].selected = false
             }
         }
-        message = scan.warnings
+        if revision == queueRevision { message = scan.warnings }
     }
 
     func play(_ id: Track.ID) {
@@ -488,7 +501,9 @@ struct ImportScan {
             guard !exporting.contains(id), let index = tracks.firstIndex(where: { $0.id == id }) else { return }
             tracks[index].replacementCover = cover
             message = "封面已预览，导出时写入。"
-        } catch { message = error.localizedDescription }
+        } catch {
+            if tracks.contains(where: { $0.id == id }) { message = error.localizedDescription }
+        }
     }
 
     func resetCover(for id: Track.ID) {
@@ -500,9 +515,18 @@ struct ImportScan {
         guard let backend, !working else { return }
         let batch = exportSelection
         let outputDirectory = target
+        let revision = queueRevision
+        let batchIDs = Set(batch.map(\.id))
         working = true
-        exporting = Set(batch.map(\.id))
-        defer { working = false; exporting.removeAll() }
+        exporting = batchIDs
+        defer {
+            if revision != queueRevision {
+                tracks.removeAll { batchIDs.contains($0.id) }
+                selection = tracks.first?.id
+            }
+            working = false
+            exporting.removeAll()
+        }
         var count = 0
         for track in batch {
             defer { exporting.remove(track.id) }
@@ -527,7 +551,7 @@ struct ImportScan {
                 }
             }
         }
-        message = "已导出 \(count) / \(batch.count) 项。"
+        message = revision == queueRevision ? "已导出 \(count) / \(batch.count) 项。" : ""
     }
 
     func archive(_ track: Track) async {
@@ -683,7 +707,7 @@ struct AudioControls: View {
             .help(library.isPlaying ? "暂停试听" : "播放试听")
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(library.playing?.title ?? "试听")
+                Text(library.playing?.title ?? "选择曲目试听")
                     .font(.callout.weight(library.playing == nil ? .regular : .semibold))
                     .foregroundStyle(library.playing == nil ? .secondary : .primary)
                     .lineLimit(1)
@@ -691,8 +715,7 @@ struct AudioControls: View {
                     Text(playing.artist).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
-            .frame(maxWidth: 140, alignment: .leading)
-            .fixedSize(horizontal: true, vertical: false)
+            .frame(width: 128, height: 32, alignment: .leading)
             .help(library.playing.map { "\($0.title) · \($0.artist)" } ?? "选择一首曲目试听")
             .accessibilityIdentifier("playing-track-title")
 
@@ -706,7 +729,7 @@ struct AudioControls: View {
             rateControl
         }
         .padding(.horizontal, 15)
-        .padding(.vertical, 9)
+        .frame(height: 48)
         .onChange(of: library.playing?.id) { _, _ in
             scrubPosition.wrappedValue = nil
             hover.wrappedValue = nil
@@ -793,6 +816,64 @@ func droppedURLs(_ providers: [NSItemProvider], completion: @escaping ([URL]) ->
     return true
 }
 
+struct DropInvitation: View {
+    let icon: String
+    let title: String
+    let dropTitle: String
+    let isTargeted: Bool
+
+    var body: some View {
+        VStack(spacing: 10) {
+            Image(systemName: icon)
+                .font(.system(size: 32, weight: .medium))
+                .foregroundStyle(Color.accentColor)
+                .accessibilityHidden(true)
+            Text(isTargeted ? dropTitle : title)
+                .font(.title3.weight(.semibold))
+            Text("或点击选择")
+                .foregroundStyle(Color.accentColor)
+                .font(.callout)
+                .opacity(isTargeted ? 0 : 1)
+        }
+        .multilineTextAlignment(.center)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background {
+            RoundedRectangle(cornerRadius: 16)
+                .fill(.regularMaterial)
+            RoundedRectangle(cornerRadius: 16)
+                .fill(isTargeted ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.025))
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: 16)
+                .strokeBorder(isTargeted ? Color.accentColor : Color.secondary.opacity(0.45),
+                              style: StrokeStyle(lineWidth: 1, dash: [6, 5]))
+        }
+        .contentShape(Rectangle())
+    }
+}
+
+private func bundledImage(_ name: String) -> NSImage? {
+    guard let url = Bundle.main.url(forResource: name, withExtension: "png") else { return nil }
+    return NSImage(contentsOf: url)
+}
+
+struct AuthorAvatar: View {
+    let size: CGFloat
+
+    var body: some View {
+        Group {
+            if let avatar = bundledImage("author-avatar") {
+                Image(nsImage: avatar).renderingMode(.original).resizable().scaledToFill()
+            } else {
+                Image(systemName: "person.crop.circle").resizable().scaledToFit()
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(Circle())
+        .accessibilityHidden(true)
+    }
+}
+
 struct Workbench: View {
     @StateObject var library = Library()
 
@@ -835,9 +916,14 @@ struct Workbench: View {
         .frame(minWidth: 750, minHeight: 540)
         .toolbar {
             ToolbarItem {
-                Button("关于", systemImage: "info.circle") { aboutOpen.wrappedValue.toggle() }
-                    .help("关于音乐转转与项目源码")
-                    .popover(isPresented: aboutOpen.projectedValue, arrowEdge: .bottom) { ProjectAbout() }
+                Button {
+                    aboutOpen.wrappedValue.toggle()
+                } label: {
+                    AuthorAvatar(size: 24)
+                }
+                .accessibilityLabel("关于" + productName)
+                .help("作者、联系方式与 GitHub")
+                .popover(isPresented: aboutOpen.projectedValue, arrowEdge: .bottom) { ProjectAbout() }
             }
         }
         .task { if library.backend == nil { await library.start() } }
@@ -859,23 +945,9 @@ struct Workbench: View {
 
     private var emptyQueue: some View {
         Button(action: chooseInputs) {
-            VStack(spacing: 10) {
-                Image(systemName: "tray.and.arrow.down")
-                    .font(.system(size: 32, weight: .medium))
-                    .foregroundStyle(Color.accentColor)
-                    .accessibilityHidden(true)
-                Text(library.queueTarget ? "松开即可导入" : "将音乐文件或文件夹拖到这里")
-                    .font(.title3.weight(.semibold))
-                Text("或点击选择").foregroundStyle(Color.accentColor).font(.callout)
-            }
-            .frame(width: 375, height: 160)
-            .background(.quaternary.opacity(library.queueTarget ? 1 : 0.5), in: RoundedRectangle(cornerRadius: 16))
-            .overlay {
-                RoundedRectangle(cornerRadius: 16)
-                    .strokeBorder(library.queueTarget ? Color.accentColor : Color.secondary.opacity(0.45),
-                                  style: StrokeStyle(lineWidth: 1, dash: [6, 5]))
-            }
-            .contentShape(Rectangle())
+            DropInvitation(icon: "tray.and.arrow.down", title: "将音乐文件或文件夹拖到这里",
+                           dropTitle: "松开即可导入", isTargeted: library.queueTarget)
+                .frame(width: 375, height: 160)
         }
         .buttonStyle(.plain)
         .accessibilityLabel("添加音乐文件或文件夹")
@@ -988,39 +1060,54 @@ struct Workbench: View {
         }
     }
 
-    func detail(_ track: Track) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                ArtworkView(library: library, request: library.artworkRequest(for: track, pixels: 480)) {
-                    RoundedRectangle(cornerRadius: 14)
-                        .fill(Color.accentColor.opacity(library.coverTarget ? 0.2 : 0.1))
-                        .overlay {
-                            VStack(spacing: 9) {
-                                Image(systemName: "photo").font(.largeTitle)
-                                Text("拖入封面图片")
-                            }.foregroundStyle(.secondary)
-                        }
-                }
+    private func chooseCover(for id: Track.ID) {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.jpeg, .png]
+        panel.prompt = "选择封面"
+        if panel.runModal() == .OK, let url = panel.url {
+            Task { await library.setCover(url, for: id) }
+        }
+    }
+
+    private func coverArea(_ track: Track, request: ArtworkRequest?) -> some View {
+        let invitation = DropInvitation(icon: "photo", title: "将封面图片拖到这里",
+                                        dropTitle: request == nil ? "松开即可添加封面" : "松开即可更换封面",
+                                        isTargeted: library.coverTarget)
+        return Button {
+            chooseCover(for: track.id)
+        } label: {
+            ArtworkView(library: library, request: request) { invitation }
                 .frame(maxWidth: .infinity).frame(height: 205)
-                .background(Color.accentColor.opacity(library.coverTarget ? 0.2 : 0.08),
-                            in: RoundedRectangle(cornerRadius: 14))
-                .clipShape(RoundedRectangle(cornerRadius: 14))
-                .onDrop(of: [.fileURL], isTargeted: $library.coverTarget) { providers in
-                    droppedURLs(providers) { urls in
-                        if let image = urls.first { Task { await library.setCover(image, for: track.id) } }
+                .background(Color.accentColor.opacity(request == nil ? 0 : 0.08))
+                .clipShape(RoundedRectangle(cornerRadius: 16))
+                .overlay {
+                    if library.coverTarget && request != nil {
+                        invitation.accessibilityHidden(true).allowsHitTesting(false)
                     }
                 }
-                HStack {
-                    Button("选择封面") {
-                        let panel = NSOpenPanel()
-                        panel.allowedContentTypes = [.jpeg, .png]
-                        if panel.runModal() == .OK, let url = panel.url { Task { await library.setCover(url, for: track.id) } }
-                    }
-                    if track.coverFile != nil {
-                        Button("撤销换图") { library.resetCover(for: track.id) }
-                    }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(library.exporting.contains(track.id))
+        .accessibilityLabel(request == nil ? "选择封面图片" : "更换封面图片")
+        .accessibilityHint("也可拖入 JPEG 或 PNG")
+        .onDrop(of: [.fileURL], isTargeted: $library.coverTarget) { providers in
+            guard !library.exporting.contains(track.id) else { return false }
+            return droppedURLs(providers) { urls in
+                if let image = urls.first { Task { await library.setCover(image, for: track.id) } }
+            }
+        }
+    }
+
+    func detail(_ track: Track) -> some View {
+        let cover = library.artworkRequest(for: track, pixels: 480)
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                coverArea(track, request: cover)
+                if track.coverFile != nil {
+                    Button("撤销换图") { library.resetCover(for: track.id) }
+                        .disabled(library.exporting.contains(track.id))
                 }
-                .disabled(library.exporting.contains(track.id))
                 Text(track.title).font(.title2.bold()).textSelection(.enabled)
                 TrackStatusLabels(track: track)
                 if let error = track.error {
@@ -1060,10 +1147,7 @@ struct ProjectAbout: View {
             Text("音乐格式转换与批量导出").font(.callout).foregroundStyle(.secondary)
             Divider()
             HStack(spacing: 9) {
-                if let avatar = bundledImage("author-avatar") {
-                    Image(nsImage: avatar).resizable().scaledToFill()
-                        .frame(width: 32, height: 32).clipShape(Circle()).accessibilityHidden(true)
-                }
+                AuthorAvatar(size: 32)
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Jace").font(.callout.weight(.semibold))
                     Link(contact, destination: URL(string: "mailto:" + contact)!)
@@ -1091,11 +1175,6 @@ struct ProjectAbout: View {
         }
         .padding(18)
         .frame(width: 330)
-    }
-
-    private func bundledImage(_ name: String) -> NSImage? {
-        guard let url = Bundle.main.url(forResource: name, withExtension: "png") else { return nil }
-        return NSImage(contentsOf: url)
     }
 }
 
@@ -1154,6 +1233,20 @@ struct DesktopApp: App {
         library.tracks = inspected
         let first = inspected[0]
         let second = inspected[1]
+        if let fixture = Bundle.main.url(forResource: "author-avatar", withExtension: "png") {
+            let original = library.artworkRequest(for: first, pixels: 480)
+            await library.setCover(fixture, for: first.id)
+            guard let changed = library.tracks.first, let request = library.artworkRequest(for: changed, pixels: 480),
+                  request.url == fixture, request.revision != nil, changed.statuses.contains(.ready),
+                  !changed.statuses.contains(.coverPending) else {
+                throw NoticeError(message: "设置封面没有更新预览状态。")
+            }
+            library.resetCover(for: first.id)
+            guard let reverted = library.tracks.first, library.artworkRequest(for: reverted, pixels: 480) == original else {
+                throw NoticeError(message: "撤销没有恢复源封面状态。")
+            }
+            print("选择封面、更新状态、撤销恢复：通过")
+        }
         library.select(first.id)
         library.togglePlayback()
         guard let playingItem = library.player.currentItem else {
@@ -1183,14 +1276,36 @@ struct DesktopApp: App {
         }
         library.togglePlayback()
         library.remove(second.id)
-        library.clearQueue()
-        guard library.tracks.isEmpty, library.selection == nil, library.playing?.id == second.id,
-              library.player.currentItem === secondItem,
-              inspected.allSatisfy({ FileManager.default.fileExists(atPath: $0.source.path) }) else {
-            throw NoticeError(message: "移除或清空破坏了试听或源文件。")
+        guard library.playing?.id == second.id, library.player.currentItem === secondItem else {
+            throw NoticeError(message: "单项移除打断了试听。")
         }
-        library.togglePlayback()
-        print("浏览不打断、行内切歌、倍速、暂停和移除保留试听：通过")
+        library.message = "上次导入提示"
+        library.clearQueue()
+        guard library.tracks.isEmpty, library.selection == nil, library.playing == nil,
+              library.player.currentItem == nil, !library.isPlaying, library.playbackRate == 1,
+              library.message.isEmpty,
+              inspected.allSatisfy({ FileManager.default.fileExists(atPath: $0.source.path) }) else {
+            throw NoticeError(message: "清空队列没有恢复到初始状态。")
+        }
+        print("浏览不打断、行内切歌、倍速、单项移除和清空停止试听：通过")
+
+        let exportFolder = folder.appendingPathComponent("清空时的导出", isDirectory: true)
+        try FileManager.default.createDirectory(at: exportFolder, withIntermediateDirectories: true)
+        library.tracks = [first, second]
+        library.target = exportFolder
+        let exportTask = Task { await library.exportSelected() }
+        for _ in 0..<50 {
+            if library.working { break }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        guard library.working else { throw NoticeError(message: "未能覆盖正在导出时清空的场景。") }
+        library.clearQueue()
+        await exportTask.value
+        let artifacts = try FileManager.default.contentsOfDirectory(at: exportFolder, includingPropertiesForKeys: nil)
+        guard artifacts.count == 2, library.tracks.isEmpty, library.selection == nil, library.message.isEmpty else {
+            throw NoticeError(message: "清空队列影响了正在写出的文件或未恢复界面。")
+        }
+        print("导出中清空：保留两份成品，批次结束后恢复空队列")
     }
     if inspected.count >= 3 {
         let library = Library()
