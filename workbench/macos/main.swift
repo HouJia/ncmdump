@@ -141,7 +141,7 @@ struct Track: Identifiable {
     @Published var backend: Backend?
     @Published var coverCache: [Track.ID: NSImage] = [:]
     let player = AVPlayer()
-    private var playing: Track.ID?
+    @Published private(set) var playing: Track.ID?
     private var quitObserver: NSObjectProtocol?
 
     func start() async {
@@ -159,7 +159,11 @@ struct Track: Identifiable {
     }
 
     func select(_ id: Track.ID?) {
-        if selection != id { player.pause(); player.replaceCurrentItem(with: nil); playing = nil }
+        // List may emit nil when a click lands outside a row. Keep the current track.
+        guard let id, selection != id, tracks.contains(where: { $0.id == id }) else { return }
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        playing = nil
         selection = id
     }
 
@@ -252,15 +256,50 @@ struct Track: Identifiable {
     }
 }
 
-struct PlayerView: NSViewRepresentable {
+struct AudioControls: View {
     let player: AVPlayer
-    func makeNSView(context: Context) -> AVPlayerView {
-        let view = AVPlayerView()
-        view.controlsStyle = .inline
-        view.player = player
-        return view
+
+    private func timeLabel(_ seconds: Double) -> String {
+        let whole = seconds.isFinite ? Int(max(0, seconds)) : 0
+        return String(format: "%d:%02d", whole / 60, whole % 60)
     }
-    func updateNSView(_ view: AVPlayerView, context: Context) { view.player = player }
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 0.25)) { _ in
+            let duration = player.currentItem?.duration.seconds ?? 0
+            let canSeek = duration.isFinite && duration > 0
+            let now = player.currentTime().seconds
+            let isPaused = player.timeControlStatus == .paused
+            HStack(spacing: 10) {
+                Button {
+                    if isPaused {
+                        if canSeek && now >= duration - 0.1 { player.seek(to: .zero) }
+                        player.play()
+                    } else {
+                        player.pause()
+                    }
+                } label: {
+                    Image(systemName: isPaused ? "play.fill" : "pause.fill")
+                        .frame(width: 18)
+                }
+                .accessibilityLabel(isPaused ? "播放" : "暂停")
+                Text(timeLabel(now)).monospacedDigit()
+                Slider(value: Binding(get: {
+                    guard now.isFinite, canSeek else { return 0 }
+                    return min(duration, max(0, now))
+                }, set: { seconds in
+                    player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600))
+                }), in: 0...(canSeek ? duration : 1))
+                .disabled(!canSeek)
+                .accessibilityLabel("试听进度")
+                Text(canSeek ? timeLabel(duration) : "–:––").monospacedDigit()
+            }
+            .font(.caption)
+            .padding(.vertical, 8)
+            .padding(.horizontal, 10)
+            .background(.quaternary, in: RoundedRectangle(cornerRadius: 9))
+        }
+    }
 }
 
 func droppedURLs(_ providers: [NSItemProvider], completion: @escaping ([URL]) -> Void) -> Bool {
@@ -387,8 +426,11 @@ struct Workbench: View {
                 if let info = track.info {
                     Text(track.artist + " · " + (info.tags["album"] ?? "专辑未知")).foregroundStyle(.secondary)
                     Text("\(info.format.uppercased()) · \(info.sampleRate ?? "—") Hz · \(info.channels) 声道").font(.caption)
-                    Button("试听", systemImage: "play.fill") { library.play(track) }
-                    PlayerView(player: library.player).frame(height: 52)
+                    if library.playing == track.id {
+                        AudioControls(player: library.player)
+                    } else {
+                        Button("试听", systemImage: "play.fill") { library.play(track) }
+                    }
                     if let output = track.output {
                         HStack {
                             Button("在 Finder 显示") { NSWorkspace.shared.activateFileViewerSelecting([output]) }
@@ -407,13 +449,15 @@ struct DesktopApp: App {
     }
 }
 
-func runSmoke(_ files: [String]) async throws {
+@MainActor func runSmoke(_ files: [String]) async throws {
     let backend = try Backend.start()
     defer { backend.process.terminate(); backend.process.waitUntilExit() }
     let folder = URL(fileURLWithPath: files[0], isDirectory: true)
+    var inspected: [Track] = []
     for name in files.dropFirst() {
         let input = URL(fileURLWithPath: name)
         let decoded = try await backend.submit(backend.endpoint("tracks", query: [.init(name: "name", value: input.lastPathComponent)]), file: input)
+        inspected.append(Track(source: input, info: decoded))
         let media = backend.endpoint("tracks/\(decoded.id)/audio")
         var seek = URLRequest(url: media); seek.setValue("bytes=0-127", forHTTPHeaderField: "Range")
         let (range, response) = try await URLSession.shared.data(for: seek)
@@ -424,6 +468,29 @@ func runSmoke(_ files: [String]) async throws {
         _ = try await backend.download("tracks/\(decoded.id)/export", to: folder,
                                        name: output.outputName ?? "export.\(decoded.format)")
         print("\(decoded.format) \(decoded.tags["title"] ?? "—") \(decoded.tags["artist"] ?? "—") \(decoded.tags["album"] ?? "—") cover=\(decoded.cover)")
+    }
+    if inspected.count >= 2 {
+        let library = Library()
+        library.backend = backend
+        library.tracks = inspected
+        let first = inspected[0]
+        let second = inspected[1]
+        library.select(first.id)
+        library.play(first)
+        guard let playingItem = library.player.currentItem else {
+            throw NoticeError(message: "试听未准备。")
+        }
+        library.select(nil)
+        library.select(first.id)
+        guard library.selection == first.id, library.playing == first.id,
+              library.player.currentItem === playingItem else {
+            throw NoticeError(message: "空白选中或点击同一首导致试听被重置。")
+        }
+        library.select(second.id)
+        guard library.selection == second.id, library.playing == nil, library.player.currentItem == nil else {
+            throw NoticeError(message: "切换曲目后旧试听未停止。")
+        }
+        print("空白及同曲保持试听，换曲停止旧试听")
     }
 }
 
