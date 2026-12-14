@@ -133,7 +133,7 @@ struct Track: Identifiable {
         if output != nil {
             return info.coverPending == true ? [.exported, .coverPending] : [.exported]
         }
-        return info.cover || coverFile != nil ? [.ready] : [.coverPending, .ready]
+        return info.cover || coverFile != nil ? [.ready] : [.ready, .coverPending]
     }
 }
 
@@ -275,6 +275,7 @@ struct ImportScan {
         let duration: Double?
     }
 
+    private static let recentExportDirectoryKey = "recentExportDirectory"
     static let playbackRates: [Float] = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]
 
     @Published var tracks: [Track] = []
@@ -296,13 +297,15 @@ struct ImportScan {
     var hasRemovableTracks: Bool { tracks.contains { !exporting.contains($0.id) } }
 
     let player = AVPlayer()
+    private let defaults: UserDefaults
     private let artworkCache = NSCache<NSString, NSImage>()
     private var queueRevision = 0
     private var quitObserver: NSObjectProtocol?
     private var playbackObserver: NSKeyValueObservation?
     private var playbackErrorObserver: NSKeyValueObservation?
 
-    init() {
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         artworkCache.totalCostLimit = 12 * 1024 * 1024
         artworkCache.countLimit = 200
         playbackObserver = player.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
@@ -322,6 +325,20 @@ struct ImportScan {
                 }
             }
         } catch { message = error.localizedDescription }
+    }
+
+    var exportPickerStartDirectory: URL? {
+        let recent = defaults.string(forKey: Self.recentExportDirectoryKey)
+            .map { URL(fileURLWithPath: $0, isDirectory: true) }
+        let source = (current ?? tracks.first)?.source.deletingLastPathComponent()
+        return [recent, source].compactMap { $0 }.first { directory in
+            (try? directory.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+        }
+    }
+
+    func chooseExportDirectory(_ directory: URL) {
+        target = directory
+        defaults.set(directory.path, forKey: Self.recentExportDirectoryKey)
     }
 
     func select(_ id: Track.ID?) {
@@ -874,6 +891,50 @@ struct AuthorAvatar: View {
     }
 }
 
+@MainActor
+final class WorkbenchSplitController: NSSplitViewController {
+    static let queueMinimum: CGFloat = 330
+    static let detailsMinimum: CGFloat = 270
+    private var positioned = false
+
+    static func initialQueueWidth(for availableWidth: CGFloat) -> CGFloat {
+        min(max(availableWidth * 2 / 3, queueMinimum), availableWidth - detailsMinimum)
+    }
+
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        let width = splitView.bounds.width - splitView.dividerThickness
+        guard !positioned, width >= Self.queueMinimum + Self.detailsMinimum else { return }
+        positioned = true
+        splitView.setPosition(Self.initialQueueWidth(for: width), ofDividerAt: 0)
+    }
+
+    func appendPane<Content: View>(_ content: Content, minimumWidth: CGFloat) {
+        let item = NSSplitViewItem(viewController: NSHostingController(rootView: content))
+        item.minimumThickness = minimumWidth
+        addSplitViewItem(item)
+    }
+}
+
+struct WorkbenchSplit<Queue: View, Details: View>: NSViewControllerRepresentable {
+    let queue: Queue
+    let details: Details
+
+    func makeNSViewController(context: Context) -> WorkbenchSplitController {
+        let controller = WorkbenchSplitController()
+        controller.splitView.isVertical = true
+        controller.splitView.dividerStyle = .thin
+        controller.appendPane(queue, minimumWidth: WorkbenchSplitController.queueMinimum)
+        controller.appendPane(details, minimumWidth: WorkbenchSplitController.detailsMinimum)
+        return controller
+    }
+
+    func updateNSViewController(_ controller: WorkbenchSplitController, context: Context) {
+        (controller.splitViewItems[0].viewController as? NSHostingController<Queue>)?.rootView = queue
+        (controller.splitViewItems[1].viewController as? NSHostingController<Details>)?.rootView = details
+    }
+}
+
 struct Workbench: View {
     @StateObject var library = Library()
 
@@ -884,23 +945,13 @@ struct Workbench: View {
             if library.tracks.isEmpty {
                 emptyQueue
             } else {
-                HSplitView {
-                    queue
-                    if let track = library.current {
-                        detail(track)
-                    }
-                }
+                WorkbenchSplit(queue: queue, details: detailPane)
             }
             Divider()
             AudioControls(library: library)
             Divider()
             HStack {
-                Button(library.target?.lastPathComponent ?? "与源文件同目录") {
-                    let panel = NSOpenPanel()
-                    panel.canChooseFiles = false
-                    panel.canChooseDirectories = true
-                    if panel.runModal() == .OK { library.target = panel.url }
-                }
+                Button(library.target?.lastPathComponent ?? "与源文件同目录", action: chooseExportDirectory)
                 if library.target != nil { Button("恢复同目录") { library.target = nil } }
                 Spacer()
                 if !library.message.isEmpty {
@@ -927,6 +978,20 @@ struct Workbench: View {
             }
         }
         .task { if library.backend == nil { await library.start() } }
+    }
+
+    @ViewBuilder private var detailPane: some View {
+        if let track = library.current { detail(track) }
+    }
+
+    private func chooseExportDirectory() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.directoryURL = library.exportPickerStartDirectory
+        if panel.runModal() == .OK, let directory = panel.url {
+            library.chooseExportDirectory(directory)
+        }
     }
 
     private func chooseInputs() {
@@ -993,7 +1058,7 @@ struct Workbench: View {
                 }
             }
         }
-        .padding(20).frame(minWidth: 330)
+        .padding(20)
         .background(library.queueTarget ? Color.accentColor.opacity(0.10) : Color.clear)
         .onDrop(of: [.fileURL], isTargeted: $library.queueTarget, perform: acceptInputs)
     }
@@ -1127,7 +1192,7 @@ struct Workbench: View {
                     }
                 }
             }.padding(20)
-        }.frame(minWidth: 270)
+        }
     }
 }
 
@@ -1211,6 +1276,34 @@ struct DesktopApp: App {
         throw NoticeError(message: "未正确导入子目录中的曲目或去除重复文件。")
     }
     print("文件夹递归导入、忽略歌词和隐藏文件、去重及毫秒映射：通过")
+
+    let suite = "com.hjs.media-workbench.smoke.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let preferences = Library(defaults: defaults)
+    preferences.tracks = [Track(source: URL(fileURLWithPath: files[1])), Track(source: nested)]
+    preferences.select(preferences.tracks[1].id)
+    guard preferences.exportPickerStartDirectory == child else {
+        throw NoticeError(message: "首次选择目录时没有定位到当前曲目的源目录。")
+    }
+    preferences.chooseExportDirectory(testTree)
+    preferences.clearQueue()
+    let reopened = Library(defaults: defaults)
+    reopened.tracks = [Track(source: nested)]
+    guard reopened.target == nil, reopened.exportPickerStartDirectory == testTree else {
+        throw NoticeError(message: "上次所选目录没有跨会话保留，或错误地改变了导出模式。")
+    }
+    let removable = testTree.appendingPathComponent("removed", isDirectory: true)
+    try FileManager.default.createDirectory(at: removable, withIntermediateDirectories: false)
+    reopened.chooseExportDirectory(removable)
+    try FileManager.default.removeItem(at: removable)
+    guard reopened.exportPickerStartDirectory == child,
+          WorkbenchSplitController.initialQueueWidth(for: 879) == 586,
+          WorkbenchSplitController.initialQueueWidth(for: 749) == 479 else {
+        throw NoticeError(message: "失效目录回退或分栏初始宽度不正确。")
+    }
+    print("目录选择起点、跨会话保留、失效回退及分栏尺寸：通过")
+
     var inspected: [Track] = []
     for name in files.dropFirst() {
         let input = URL(fileURLWithPath: name)
@@ -1233,6 +1326,10 @@ struct DesktopApp: App {
         library.tracks = inspected
         let first = inspected[0]
         let second = inspected[1]
+        if let missing = inspected.first(where: { $0.info?.cover == false }),
+           missing.statuses != [.ready, .coverPending] {
+            throw NoticeError(message: "待补封面的曲目没有先显示可导出标签。")
+        }
         if let fixture = Bundle.main.url(forResource: "author-avatar", withExtension: "png") {
             let original = library.artworkRequest(for: first, pixels: 480)
             await library.setCover(fixture, for: first.id)

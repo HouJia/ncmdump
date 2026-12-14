@@ -20,11 +20,25 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleIdentifier</key><string>com.hjs.media-workbench</string>
 <key>CFBundleName</key><string>音乐文件转换</string>
 <key>CFBundleDisplayName</key><string>音乐文件转换</string>
+<key>CFBundleAlternateNames</key>
+<array>
+  <string>网易</string>
+  <string>网易云</string>
+  <string>网易云音乐</string>
+  <string>NetEase</string>
+  <string>NetEase Cloud Music</string>
+  <string>NCM</string>
+  <string>QQ音乐</string>
+  <string>QQ 音乐</string>
+  <string>QQ Music</string>
+  <string>qqmusic</string>
+</array>
+<key>MDItemKeywords</key><string>网易, 网易云, 网易云音乐, NetEase, NetEase Cloud Music, NCM, QQ音乐, QQ 音乐, QQ Music, qqmusic</string>
 <key>CFBundleExecutable</key><string>MediaWorkbench</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleIconFile</key><string>MusicConvert.icns</string>
-<key>CFBundleVersion</key><string>5</string>
-<key>CFBundleShortVersionString</key><string>0.1.4</string>
+<key>CFBundleVersion</key><string>6</string>
+<key>CFBundleShortVersionString</key><string>0.1.5</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
 <key>NSHighResolutionCapable</key><true/>

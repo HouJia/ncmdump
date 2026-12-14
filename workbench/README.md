@@ -23,3 +23,5 @@ mkdir /tmp/ncm-workbench-smoke
 右上角作者头像打开「关于」，采用 [书签同步](https://github.com/jacegarage/hjs-bookmark-sync) 的作者头像、署名、邮件和单色 GitHub 图形，源码入口指向本项目。头像和图形随包提供。
 
 Mac 应用图标由 `workbench/macos/make-icon.swift` 绘制并随构建打包。
+
+应用包使用 `CFBundleAlternateNames` 和 `MDItemKeywords` 声明网易云、NetEase、NCM、QQ 音乐和 qqmusic 等关联词。系统索引可用于找到应用，具体输入格式见现行支持矩阵。
