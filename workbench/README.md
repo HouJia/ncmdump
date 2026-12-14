@@ -1,4 +1,4 @@
-# 音乐文件转换（Mac 本机预览版）
+# 音乐解密转换（Mac 本机预览版）
 
 需要 Python 3、FFmpeg、FFprobe 和已核验的 ncmdump 2.0.0。本机服务只绑定回环地址，退出后清理导入的副本。Mac 原生界面使用 SwiftUI 和 AVKit。服务器负责流式接收、临时转换、标签与封面回读、范围读取和下载。音乐原件不被覆盖。
 
@@ -25,3 +25,5 @@ mkdir /tmp/ncm-workbench-smoke
 Mac 应用图标由 `workbench/macos/make-icon.swift` 绘制并随构建打包。
 
 应用包使用 `CFBundleAlternateNames` 和 `MDItemKeywords` 声明网易云、NetEase、NCM、QQ 音乐和 qqmusic 等关联词。系统索引可用于找到应用，具体输入格式见现行支持矩阵。
+
+在 Finder 中右键 NCM，选「打开方式 → 音乐解密转换」可导入队列。本应用声明为候选打开程序。系统已发送的文件在后端就绪后处理，重复文件按来源路径去重。

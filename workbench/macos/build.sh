@@ -18,8 +18,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>com.hjs.media-workbench</string>
-<key>CFBundleName</key><string>音乐文件转换</string>
-<key>CFBundleDisplayName</key><string>音乐文件转换</string>
+<key>CFBundleName</key><string>音乐解密转换</string>
+<key>CFBundleDisplayName</key><string>音乐解密转换</string>
 <key>CFBundleAlternateNames</key>
 <array>
   <string>网易</string>
@@ -37,8 +37,17 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleExecutable</key><string>MediaWorkbench</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleIconFile</key><string>MusicConvert.icns</string>
-<key>CFBundleVersion</key><string>6</string>
-<key>CFBundleShortVersionString</key><string>0.1.5</string>
+<key>CFBundleDocumentTypes</key>
+<array>
+  <dict>
+    <key>CFBundleTypeExtensions</key><array><string>ncm</string></array>
+    <key>CFBundleTypeName</key><string>NetEase Cloud Music Audio File</string>
+    <key>CFBundleTypeRole</key><string>Viewer</string>
+    <key>LSHandlerRank</key><string>Alternate</string>
+  </dict>
+</array>
+<key>CFBundleVersion</key><string>7</string>
+<key>CFBundleShortVersionString</key><string>0.1.6</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
 <key>NSHighResolutionCapable</key><true/>

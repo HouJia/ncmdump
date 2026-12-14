@@ -6,7 +6,7 @@ import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
 
-private let productName = "音乐文件转换"
+private let productName = "音乐解密转换"
 
 struct MediaInfo: Decodable {
     let id: String
@@ -285,7 +285,9 @@ struct ImportScan {
     @Published var queueTarget = false
     @Published var coverTarget = false
     @Published var message = ""
-    @Published var backend: Backend?
+    @Published var backend: Backend? {
+        didSet { scheduleOpenedFiles() }
+    }
     @Published private(set) var exporting: Set<Track.ID> = []
     @Published private(set) var playing: PlayingTrack?
     @Published private(set) var isPlaying = false
@@ -300,6 +302,8 @@ struct ImportScan {
     private let defaults: UserDefaults
     private let artworkCache = NSCache<NSString, NSImage>()
     private var queueRevision = 0
+    private var starting = false
+    private var openedFiles: [URL] = []
     private var quitObserver: NSObjectProtocol?
     private var playbackObserver: NSKeyValueObservation?
     private var playbackErrorObserver: NSKeyValueObservation?
@@ -314,6 +318,9 @@ struct ImportScan {
     }
 
     func start() async {
+        guard backend == nil, !starting else { return }
+        starting = true
+        defer { starting = false }
         do {
             let started = try await Task.detached(priority: .userInitiated) { try Backend.start() }.value
             backend = started
@@ -378,6 +385,7 @@ struct ImportScan {
 
     func clearQueue() {
         queueRevision += 1
+        openedFiles.removeAll()
         tracks.removeAll { !exporting.contains($0.id) }
         selection = tracks.first?.id
         message = tracks.isEmpty ? "" : "等待正在导出的 \(tracks.count) 项完成…"
@@ -407,11 +415,30 @@ struct ImportScan {
         return image
     }
 
+    func openExternalFile(_ url: URL) {
+        guard url.isFileURL else { return }
+        openedFiles.append(url)
+        scheduleOpenedFiles()
+    }
+
+    private func scheduleOpenedFiles() {
+        guard backend != nil, !working, !openedFiles.isEmpty else { return }
+        Task {
+            guard backend != nil, !working, !openedFiles.isEmpty else { return }
+            let files = openedFiles
+            openedFiles.removeAll()
+            await add(files)
+        }
+    }
+
     func add(_ urls: [URL]) async {
         guard let backend, !working else { return }
         working = true
         let revision = queueRevision
-        defer { working = false }
+        defer {
+            working = false
+            scheduleOpenedFiles()
+        }
         message = "正在查找可导入的音乐…"
         let scan = await Task.detached(priority: .userInitiated) { ImportScan.scan(urls) }.value
         guard revision == queueRevision else { return }
@@ -543,6 +570,7 @@ struct ImportScan {
             }
             working = false
             exporting.removeAll()
+            scheduleOpenedFiles()
         }
         var count = 0
         for track in batch {
@@ -936,7 +964,7 @@ struct WorkbenchSplit<Queue: View, Details: View>: NSViewControllerRepresentable
 }
 
 struct Workbench: View {
-    @StateObject var library = Library()
+    @ObservedObject var library: Library
 
     private var aboutOpen = SwiftUI.State<Bool>(wrappedValue: false)
 
@@ -977,7 +1005,7 @@ struct Workbench: View {
                 .popover(isPresented: aboutOpen.projectedValue, arrowEdge: .bottom) { ProjectAbout() }
             }
         }
-        .task { if library.backend == nil { await library.start() } }
+        .task { await library.start() }
     }
 
     @ViewBuilder private var detailPane: some View {
@@ -1243,9 +1271,21 @@ struct ProjectAbout: View {
     }
 }
 
+@MainActor
+final class WorkbenchApplicationDelegate: NSObject, NSApplicationDelegate {
+    let library = Library()
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls { library.openExternalFile(url) }
+    }
+}
+
 struct DesktopApp: App {
+    @NSApplicationDelegateAdaptor(WorkbenchApplicationDelegate.self) private var appDelegate
+
     var body: some Scene {
-        WindowGroup(productName) { Workbench() }.defaultSize(width: 880, height: 650)
+        WindowGroup(productName) { Workbench(library: appDelegate.library) }
+            .defaultSize(width: 880, height: 650)
     }
 }
 
@@ -1276,6 +1316,20 @@ struct DesktopApp: App {
         throw NoticeError(message: "未正确导入子目录中的曲目或去除重复文件。")
     }
     print("文件夹递归导入、忽略歌词和隐藏文件、去重及毫秒映射：通过")
+    let pending = Library()
+    pending.openExternalFile(nested)
+    pending.openExternalFile(nested)
+    guard pending.tracks.isEmpty else { throw NoticeError(message: "准备服务前误启动了系统文件导入。") }
+    pending.backend = backend
+    for _ in 0..<200 {
+        if pending.tracks.count == 1, pending.tracks[0].info != nil, !pending.working { break }
+        try await Task.sleep(nanoseconds: 25_000_000)
+    }
+    guard pending.tracks.count == 1, pending.tracks[0].info != nil,
+          pending.selection == pending.tracks[0].id, pending.playing == nil else {
+        throw NoticeError(message: "系统打开的文件没有正确去重、导入或保留待试听状态。")
+    }
+    print("系统打开：引擎就绪后导入、去重并显示详情，通过")
 
     let suite = "com.hjs.media-workbench.smoke.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suite)!
