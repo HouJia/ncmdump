@@ -137,9 +137,11 @@ struct Track: Identifiable {
     @Published var working = false
     @Published var queueTarget = false
     @Published var coverTarget = false
-    @Published var message = "拖入 NCM，试听并核对封面。"
+    @Published var message = ""
     @Published var backend: Backend?
     @Published var coverCache: [Track.ID: NSImage] = [:]
+    var exportSelection: [Track] { tracks.filter { $0.selected && $0.info != nil && $0.output == nil } }
+    var queueSummary: String { "队列 \(tracks.count) 项 · 已选 \(exportSelection.count) 项" }
     let player = AVPlayer()
     @Published private(set) var playing: Track.ID?
     private var quitObserver: NSObjectProtocol?
@@ -173,8 +175,13 @@ struct Track: Identifiable {
         let rejected = urls.count - input.count
         if input.isEmpty { message = "当前仅支持 NCM。其他格式等待对应插件。"; return }
         let newTracks = input.filter { url in !tracks.contains { $0.source == url } }.map { Track(source: $0) }
+        if newTracks.isEmpty {
+            message = rejected > 0 ? "本次无新增曲目，\(rejected) 项格式暂不支持。" : "这些文件已在队列中。"
+            return
+        }
         tracks.append(contentsOf: newTracks)
         if selection == nil { select(newTracks.first?.id) }
+        message = "正在检查本次添加的 \(newTracks.count) 项…"
         working = true
         defer { working = false }
         for track in newTracks {
@@ -190,7 +197,7 @@ struct Track: Identifiable {
                 tracks[index].selected = false
             }
         }
-        message = "已检查 \(newTracks.count) 项。" + (rejected > 0 ? " 另有 \(rejected) 项格式暂不支持。" : "")
+        message = rejected > 0 ? "本次有 \(rejected) 项格式暂不支持。" : ""
     }
 
     func play(_ track: Track) {
@@ -222,7 +229,7 @@ struct Track: Identifiable {
 
     func exportSelected() async {
         guard let backend, !working else { return }
-        let ids = tracks.filter { $0.selected && $0.info != nil && $0.output == nil }.map { $0.id }
+        let ids = exportSelection.map(\.id)
         working = true
         defer { working = false }
         var count = 0
@@ -377,11 +384,14 @@ struct Workbench: View {
                 }
                 if library.target != nil { Button("恢复同目录") { library.target = nil } }
                 Spacer()
-                Text(library.message).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                if !library.message.isEmpty {
+                    Text(library.message).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                }
+                Text(library.queueSummary).font(.caption).monospacedDigit()
                 if library.working { ProgressView().controlSize(.small) }
                 Button("导出所选") { Task { await library.exportSelected() } }
                     .buttonStyle(.borderedProminent)
-                    .disabled(library.working || !library.tracks.contains { $0.selected && $0.info != nil && $0.output == nil })
+                    .disabled(library.working || library.exportSelection.isEmpty)
             }.padding(15)
         }
         .frame(minWidth: 710, minHeight: 540)
@@ -491,6 +501,21 @@ struct DesktopApp: App {
             throw NoticeError(message: "切换曲目后旧试听未停止。")
         }
         print("空白及同曲保持试听，换曲停止旧试听")
+    }
+    if inspected.count >= 3 {
+        let library = Library()
+        library.backend = backend
+        await library.add(inspected.prefix(2).map(\.source))
+        await library.add([inspected[2].source])
+        guard library.queueSummary == "队列 3 项 · 已选 3 项",
+              library.exportSelection.count == 3, library.message.isEmpty else {
+            throw NoticeError(message: "分批导入的队列与可导出计数不一致。")
+        }
+        library.tracks[0].selected = false
+        guard library.queueSummary == "队列 3 项 · 已选 2 项" else {
+            throw NoticeError(message: "取消勾选后没有更新选中数。")
+        }
+        print("分批加入 2+1：队列 3 项、已选 3 项；取消一项后已选 2 项")
     }
 }
 
