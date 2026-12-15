@@ -72,7 +72,7 @@
 <body>
 <header class="mast"><div class="mast-inner"><div class="brand"><span class="brand-mark" aria-hidden="true"></span>媒体导出</div><span class="muted">本机试运行</span></div></header>
 <main class="surface">
-  <div class="heading"><div><h1>导出队列</h1><p class="muted">拖入 NCM，试听并核对封面，再下载媒体或原件归档。</p></div>
+  <div class="heading"><div><h1>导出队列</h1><p class="muted">拖入网易云或 QQ 音乐文件，试听并核对封面，再下载媒体或原件归档。</p></div>
   <div class="actions"><button id="add">添加文件</button><input id="files" type="file" multiple hidden></div></div>
   <div class="layout">
     <section class="card drop-zone" id="drop" aria-label="文件队列">
@@ -169,7 +169,7 @@ function coverEditor(row){
   const art=artwork(row,'preview-art');
   art.id='cover-drop';
   const tools=make('div',null,'cover-tools');
-  if(['unsupported','pending'].includes(row.status))return [art,tools];
+  if(!row.coverEditable)return [art,tools];
   const input=make('input');input.type='file';input.accept='image/jpeg,image/png';input.hidden=true;
   const button=make('button',row.coverMissing?'选择封面':'更换封面');
   button.id='pick-cover';button.disabled=row.status==='exporting';
@@ -217,13 +217,13 @@ function renderPreview(){
   if(!row){preview.append(make('p','选择一项查看详情。','muted'));return;}
   preview.append(...coverEditor(row),make('h3',row.title),make('p',row.artist+' · '+row.album,'muted'));
   const data=make('dl');
-  const coverSource=row.customCover?'手动选图草稿':row.savedCover?'手动封面已应用':row.coverMissing?'仅有链接，待补':row.coverResolved?'本地参考文件':row.format?'内嵌原图':'暂无图片';
+  const coverSource=row.customCover?'手动选图草稿':row.savedCover?'手动封面已应用':row.embeddedCover?'内嵌原图':'暂无图片';
   for(const [label,value] of [['真实媒体',row.detail],['封面来源',coverSource],['导出名称',row.format?outputName(row):'待识别']]){
     data.append(make('dt',label),make('dd',value));
   }
   preview.append(data);
   if(row.error)preview.append(make('p',row.error,'muted'));
-  if(row.coverMissing&&!row.customCover&&!row.savedCover){
+  if(row.coverMissing&&row.coverEditable&&!row.customCover&&!row.savedCover){
     preview.append(make('p',row.status==='done'?'音频已导出，可以为成品补封面。':'可以先导出音频和已有标签，封面稍后补。','muted'));
   }
   if(row.status==='done'){
@@ -317,7 +317,7 @@ function addFiles(files){
           detail:track.format.toUpperCase()+' · '+track.sample_rate+' Hz · '+track.channels+' 声道',
           previewURL:'/tracks/'+track.id+'/audio',
           embeddedCover:track.cover?'/tracks/'+track.id+'/cover':null,
-          coverMissing:!track.cover,status:'ready',selected:true});
+          coverMissing:!track.cover,coverEditable:track.cover_editable,status:'ready',selected:true});
         automatic.push(row);
       }catch(error){row.status='unsupported';row.detail='未取得可播媒体';row.error=error.message;}
       render();

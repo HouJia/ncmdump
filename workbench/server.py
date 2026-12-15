@@ -1,4 +1,4 @@
-"""仅监听本机的 NCM 试听与导出工作台。"""
+"""仅监听本机的音乐试听与导出工作台。"""
 
 import argparse
 import hashlib
@@ -12,16 +12,21 @@ import shutil
 import signal
 import subprocess
 import tempfile
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Lock
 from urllib.parse import parse_qs, quote, urlsplit
 from uuid import uuid4
 import zipfile
 
 
 UI = Path(__file__).with_name("index.html")
+INPUTS = json.loads(Path(__file__).with_name("formats.json").read_text())
 MAX_MUSIC = 512 * 1024 * 1024
 MAX_COVER = 16 * 1024 * 1024
-AUDIO_TYPES = {".mp3": "audio/mpeg", ".flac": "audio/flac"}
+MEDIA_TYPES = {
+    ".mp3": "audio/mpeg", ".flac": "audio/flac", ".ogg": "audio/ogg",
+    ".m4a": "audio/mp4", ".mp4": "video/mp4",
+}
+COVER_EDITABLE = {".mp3", ".flac"}
 IMAGE_TYPES = {"jpeg": ("image/jpeg", "mjpeg"), "png": ("image/png", "png")}
 
 
@@ -48,14 +53,35 @@ def sha256(path):
 
 
 def music_file(directory):
-    outputs = sorted(path for path in directory.iterdir() if path.suffix in AUDIO_TYPES)
+    outputs = sorted(path for path in directory.iterdir() if path.suffix in COVER_EDITABLE)
     if len(outputs) != 1:
         raise ValueError("解包器未生成可播放的 MP3 或 FLAC。请确认输入格式。")
     return outputs[0]
 
 
+def audio_streams(report):
+    return [stream for stream in report["streams"] if stream["codec_type"] == "audio"]
+
+
 def tags_of(report):
-    return {key.lower(): value for key, value in report["format"].get("tags", {}).items()}
+    # Vorbis and Opus carry comments on the audio stream. MP3 and FLAC
+    # commonly expose them at the container level.
+    first_audio = next(iter(audio_streams(report)), {})
+    tags = {key.lower(): value for key, value in first_audio.get("tags", {}).items()}
+    tags.update({key.lower(): value for key, value in report["format"].get("tags", {}).items()})
+    return tags
+
+
+def qq_output_extension(report):
+    containers = set(report["format"]["format_name"].split(","))
+    if "mov" in containers:
+        has_video = any(stream["codec_type"] == "video" and not stream.get("disposition", {}).get("attached_pic")
+                        for stream in report["streams"])
+        return ".mp4" if has_video else ".m4a"
+    for extension in (".mp3", ".flac", ".ogg"):
+        if extension[1:] in containers:
+            return extension
+    raise ValueError("已识别 QQ 音乐封包，但其中的媒体格式暂不支持导出。")
 
 
 def duration_of(report):
@@ -131,10 +157,12 @@ def read_picture(media, stream):
 class Workbench(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, port, engine, directory):
+    def __init__(self, port, engine, directory, qq_engine=None):
         self.engine = engine
+        self.qq_engine = qq_engine
         self.directory = directory
         self.worker = BoundedSemaphore()
+        self.preview_lock = Lock()
         super().__init__(("127.0.0.1", port), Handler)
 
 
@@ -176,11 +204,11 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("文件传输中断。")
         return data
 
-    def receive_music(self, source):
+    def receive_music(self, source, ncm):
         remaining = self.request_size(MAX_MUSIC)
         with source.open("wb") as target:
             magic = self.read_exact(min(8, remaining))
-            if magic != b"CTENFDAM":
+            if ncm and magic != b"CTENFDAM":
                 raise ValueError("未识别 NCM 封包。")
             target.write(magic)
             remaining -= len(magic)
@@ -188,6 +216,38 @@ class Handler(BaseHTTPRequestHandler):
                 data = self.read_exact(min(remaining, 1024 * 1024))
                 target.write(data)
                 remaining -= len(data)
+
+    def decode_qq(self, directory, source):
+        decoded = directory / "decoded.bin"
+        with decoded.open("wb") as target:
+            result = subprocess.run([self.server.qq_engine, str(source)], stdout=target,
+                                    stderr=subprocess.PIPE, timeout=180)
+        if result.returncode:
+            # The engine's diagnostics are static and never include a key.
+            reason = result.stderr.decode("utf-8", "replace").splitlines()
+            raise ValueError(reason[0] if reason else "QQ 音乐文件无法解包，请检查原文件。")
+        try:
+            report = probe(decoded)
+        except subprocess.CalledProcessError as error:
+            raise ValueError("无法识别解包后的 QQ 音乐。文件可能已损坏，或需要外部曲目密钥。") from error
+        media = decoded.with_suffix(qq_output_extension(report))
+        decoded.rename(media)
+        return media, report
+
+    def preview_file(self, directory, media):
+        if media.suffix not in {".ogg", ".m4a", ".mp4"}:
+            return media
+        # The native player and browsers can share an AAC preview. Only the
+        # preview is encoded. The export continues to use the decoded bytes.
+        target = directory / "preview.m4a"
+        with self.server.preview_lock:
+            if not target.exists():
+                with tempfile.TemporaryDirectory(dir=directory) as staging:
+                    draft = Path(staging) / "preview.m4a"
+                    command("ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", str(media),
+                            "-map", "0:a:0", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(draft))
+                    draft.replace(target)
+        return target
 
     def send_file(self, path, mime, download=None):
         size = path.stat().st_size
@@ -245,15 +305,15 @@ class Handler(BaseHTTPRequestHandler):
             elif len(route) == 4 and route[1] == "tracks":
                 directory, report = self.get_job(route[2])
                 if route[3] == "audio":
-                    media = directory / report["media"]
-                    self.send_file(media, AUDIO_TYPES[media.suffix])
+                    media = self.preview_file(directory, directory / report["media"])
+                    self.send_file(media, MEDIA_TYPES[media.suffix])
                 elif route[3] == "cover":
                     cover = directory / "embedded-cover"
                     image_type = picture_type(cover.read_bytes())
                     self.send_file(cover, IMAGE_TYPES[image_type][0])
                 elif route[3] == "export":
                     media = directory / "exports" / report["media"]
-                    self.send_file(media, AUDIO_TYPES[media.suffix], report["output_name"])
+                    self.send_file(media, MEDIA_TYPES[media.suffix], report["output_name"])
                 elif route[3] == "archive":
                     self.send_file(directory / "export.zip", "application/zip", report["output_name"] + ".zip")
                 else:
@@ -264,6 +324,8 @@ class Handler(BaseHTTPRequestHandler):
             self.json_response(404, {"error": "没有这个项目。"})
         except (BrokenPipeError, ConnectionResetError):
             pass
+        except subprocess.SubprocessError:
+            self.json_response(422, {"error": "无法生成试听音频，可以尝试直接导出媒体。"})
 
     def do_POST(self):
         if not self.safe_browser():
@@ -290,27 +352,43 @@ class Handler(BaseHTTPRequestHandler):
             self.server.worker.release()
 
     def add_track(self, supplied_name):
+        filename = Path(supplied_name)
+        extension = filename.suffix.lower().lstrip(".")
+        only_name = name_only(filename.stem, "source") + filename.suffix
+        ncm = extension in INPUTS["ncm"]
+        if not ncm and extension not in INPUTS["qq"]:
+            raise ValueError("当前支持网易云 NCM 与 QQ 音乐 QMC、MFLAC、MGG、MMP4、TKM。")
+        if not ncm and not self.server.qq_engine:
+            raise ValueError("当前工作台缺少 QQ 音乐解码器。请使用带解码器的应用包。")
         identifier = uuid4().hex
         directory = self.server.directory / identifier
         directory.mkdir()
         try:
-            source = directory / "source.ncm"
-            self.receive_music(source)
-            command(self.server.engine, "-o", str(directory), str(source))
-            media = music_file(directory)
-            result = probe(media)
-            audio = [stream for stream in result["streams"] if stream["codec_type"] == "audio"]
-            if len(audio) != 1 or audio[0]["codec_name"] != media.suffix[1:]:
-                raise ValueError("无法确认解包后的媒体格式。")
+            source = directory / ("source.ncm" if ncm else "source.qq")
+            self.receive_music(source, ncm)
+            if ncm:
+                command(self.server.engine, "-o", str(directory), str(source))
+                media = music_file(directory)
+                result = probe(media)
+            else:
+                media, result = self.decode_qq(directory, source)
+            audio = audio_streams(result)
+            if not audio or (ncm and (len(audio) != 1 or audio[0]["codec_name"] != media.suffix[1:])):
+                raise ValueError("没有找到可播放的音频轨道。")
             pictures = pictures_of(result)
             if pictures:
-                data = read_picture(media, pictures[0]["index"])
+                if pictures[0]["codec_name"] in {"mjpeg", "png"}:
+                    data = read_picture(media, pictures[0]["index"])
+                else:
+                    data = command("ffmpeg", "-nostdin", "-v", "error", "-i", str(media),
+                                   "-map", f"0:{pictures[0]['index']}", "-frames:v", "1",
+                                   "-c:v", "png", "-f", "image2pipe", "-")
                 picture_type(data)
                 (directory / "embedded-cover").write_bytes(data)
-            only_name = name_only(supplied_name, "source.ncm")
-            report = {"id": identifier, "source_name": only_name, "media": media.name,
+            report = {"id": identifier, "source_name": only_name, "source_file": source.name, "media": media.name,
                       "format": media.suffix[1:], "tags": tags_of(result), "media_sha256": sha256(media),
                       "source_sha256": sha256(source), "cover": bool(pictures),
+                      "cover_editable": media.suffix in COVER_EDITABLE,
                       "sample_rate": audio[0].get("sample_rate"), "channels": audio[0]["channels"],
                       "duration": duration_of(result)}
             (directory / "report.json").write_text(json.dumps(report, ensure_ascii=False))
@@ -323,6 +401,8 @@ class Handler(BaseHTTPRequestHandler):
         directory, report = self.get_job(identifier)
         media = directory / report["media"]
         changed = query.get("cover", ["0"])[0] == "1"
+        if changed and media.suffix not in COVER_EDITABLE:
+            raise ValueError("这个输出格式可保留原标签与封面，暂不支持写入新封面。")
         stem = name_only(query.get("name", [Path(report["source_name"]).stem])[0], "audio")
         report["output_name"] = stem + media.suffix
         with tempfile.TemporaryDirectory(dir=directory) as staging_path:
@@ -334,6 +414,9 @@ class Handler(BaseHTTPRequestHandler):
                 with_cover(media, picture, output)
             else:
                 audio_hash(media, "pcm_s32le")
+                if media.suffix == ".mp4":
+                    command("ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", str(media),
+                            "-map", "0:v", "-map", "0:a", "-f", "null", "-")
                 shutil.copyfile(media, output)
             report["cover_pending"] = not report["cover"] and not changed
             report["output_sha256"] = sha256(output)
@@ -342,7 +425,7 @@ class Handler(BaseHTTPRequestHandler):
             staged_zip = staging / "export.zip"
             with zipfile.ZipFile(staged_zip, "w") as archive:
                 archive.write(output, "media/" + report["output_name"])
-                archive.write(directory / "source.ncm", "original/" + report["source_name"])
+                archive.write(directory / report["source_file"], "original/" + report["source_name"])
                 archive.writestr("manifest.json", manifest)
             exports = directory / "exports"
             exports.mkdir(exist_ok=True)
@@ -355,17 +438,21 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--engine", required=True, help="已核验的 ncmdump 可执行文件")
+    parser.add_argument("--qq-engine", help="已构建的 qmc-decode 可执行文件")
     parser.add_argument("--port", default=8099, type=int)
     args = parser.parse_args()
     engine = shutil.which(args.engine)
     if not engine or not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         parser.error("需要 ncmdump、FFmpeg 和 FFprobe。")
+    qq_engine = shutil.which(args.qq_engine) if args.qq_engine else None
+    if args.qq_engine and not qq_engine:
+        parser.error("无法找到 QQ 音乐解码器。")
     def stop(_signum, _frame):
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, stop)
     with tempfile.TemporaryDirectory(prefix="ncm-workbench-") as directory:
-        with Workbench(args.port, str(Path(engine).resolve()), Path(directory)) as server:
+        with Workbench(args.port, str(Path(engine).resolve()), Path(directory), qq_engine) as server:
             print(f"本机工作台 http://127.0.0.1:{server.server_port}", flush=True)
             try:
                 server.serve_forever()

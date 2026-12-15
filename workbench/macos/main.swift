@@ -8,11 +8,19 @@ import UniformTypeIdentifiers
 
 private let productName = "音乐解密转换"
 
+private let inputExtensions: Set<String> = {
+    guard let manifest = Bundle.main.url(forResource: "formats", withExtension: "json"),
+          let data = try? Data(contentsOf: manifest),
+          let formats = try? JSONDecoder().decode([String: [String]].self, from: data) else { return [] }
+    return Set(formats.values.joined())
+}()
+
 struct MediaInfo: Decodable {
     let id: String
     let format: String
     let tags: [String: String]
     let cover: Bool
+    let coverEditable: Bool
     let sampleRate: String?
     let channels: Int
     let duration: Double?
@@ -22,6 +30,7 @@ struct MediaInfo: Decodable {
     enum CodingKeys: String, CodingKey {
         case id, format, tags, cover, channels, duration
         case sampleRate = "sample_rate", outputName = "output_name", coverPending = "cover_pending"
+        case coverEditable = "cover_editable"
     }
 }
 
@@ -41,12 +50,13 @@ struct Backend {
             throw NoticeError(message: "需要本机的 Python 3。请安装 Apple 命令行开发工具。")
         }
         let bundledCLI = resources.appendingPathComponent("ncmdump")
+        let qqCLI = resources.appendingPathComponent("qmc-decode")
         let server = resources.appendingPathComponent("server.py")
         let process = Process()
         let pipe = Pipe()
         process.executableURL = python
-        process.arguments = [server.path, "--engine", bundledCLI.path, "--port", "0"]
-        process.environment = ["PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"]
+        process.arguments = [server.path, "--engine", bundledCLI.path, "--qq-engine", qqCLI.path, "--port", "0"]
+        process.environment = ["PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1"]
         process.standardOutput = pipe
         process.standardError = FileHandle.standardError
         try process.run()
@@ -244,13 +254,13 @@ struct ImportScan {
                 let entries = FileManager.default.enumerator(at: url, includingPropertiesForKeys: Array(keys),
                     options: [.skipsHiddenFiles, .skipsPackageDescendants]) { _, _ in errors += 1; return true }
                 let music = entries?.compactMap { entry -> URL? in
-                    guard let entry = entry as? URL, entry.pathExtension.lowercased() == "ncm",
+                    guard let entry = entry as? URL, inputExtensions.contains(entry.pathExtension.lowercased()),
                           (try? entry.resourceValues(forKeys: keys))?.isRegularFile == true else { return nil }
                     return entry
                 } ?? []
                 result.files += music.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
                 result.unreadable += errors + (entries == nil ? 1 : 0)
-            } else if type.isRegularFile == true && url.pathExtension.lowercased() == "ncm" {
+            } else if type.isRegularFile == true && inputExtensions.contains(url.pathExtension.lowercased()) {
                 result.files.append(url)
             } else {
                 result.unsupported += 1
@@ -445,7 +455,7 @@ struct ImportScan {
         var known = Set(tracks.map { $0.source.resolvingSymlinksInPath() })
         let newTracks = scan.files.filter { known.insert($0.resolvingSymlinksInPath()).inserted }.map { Track(source: $0) }
         if newTracks.isEmpty {
-            let status = scan.files.isEmpty ? "未找到可导入的 NCM 文件。" : "这些文件已在队列中。"
+            let status = scan.files.isEmpty ? "未找到可导入的网易云或 QQ 音乐文件。" : "这些文件已在队列中。"
             message = status + scan.warnings
             return
         }
@@ -533,7 +543,7 @@ struct ImportScan {
     }
 
     func setCover(_ file: URL, for id: Track.ID) async {
-        guard !exporting.contains(id), tracks.contains(where: { $0.id == id }) else { return }
+        guard !exporting.contains(id), tracks.first(where: { $0.id == id })?.info?.coverEditable == true else { return }
         do {
             let cover = CoverReplacement(url: file)
             let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
@@ -1028,7 +1038,7 @@ struct Workbench: View {
         panel.canChooseFiles = true
         panel.allowsMultipleSelection = true
         panel.prompt = "导入"
-        panel.message = "选择音乐文件或文件夹。选择文件夹会查找其中及子文件夹内的 NCM。"
+        panel.message = "选择音乐文件或文件夹。选择文件夹会查找其中及子文件夹内的网易云和 QQ 音乐。"
         if panel.runModal() == .OK { Task { await library.add(panel.urls) } }
     }
 
@@ -1162,7 +1172,19 @@ struct Workbench: View {
         }
     }
 
-    private func coverArea(_ track: Track, request: ArtworkRequest?) -> some View {
+    @ViewBuilder private func coverArea(_ track: Track, request: ArtworkRequest?) -> some View {
+        if track.info?.coverEditable == true {
+            editableCoverArea(track, request: request)
+        } else if request != nil {
+            ArtworkView(library: library, request: request) { Image(systemName: "photo") }
+                .frame(maxWidth: .infinity).frame(height: 205)
+                .background(Color.accentColor.opacity(0.08))
+                .clipShape(RoundedRectangle(cornerRadius: 16))
+                .accessibilityLabel("内嵌封面")
+        }
+    }
+
+    private func editableCoverArea(_ track: Track, request: ArtworkRequest?) -> some View {
         let invitation = DropInvitation(icon: "photo", title: "将封面图片拖到这里",
                                         dropTitle: request == nil ? "松开即可添加封面" : "松开即可更换封面",
                                         isTargeted: library.coverTarget)
@@ -1209,6 +1231,9 @@ struct Workbench: View {
                 if let info = track.info {
                     Text(track.artist + " · " + (info.tags["album"] ?? "专辑未知")).foregroundStyle(.secondary)
                     Text("\(info.format.uppercased()) · \(info.sampleRate ?? "—") Hz · \(info.channels) 声道").font(.caption)
+                    if !info.coverEditable {
+                        Text("保留已有封面。此格式暂不支持更换封面。").font(.caption).foregroundStyle(.secondary)
+                    }
                     Text(track.source.lastPathComponent).font(.caption).foregroundStyle(.secondary)
                         .textSelection(.enabled)
                     Button("试听此曲", systemImage: "play.fill") { library.play(track.id) }
@@ -1305,7 +1330,8 @@ struct DesktopApp: App {
     let child = testTree.appendingPathComponent("子目录", isDirectory: true)
     try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: testTree) }
-    let nested = child.appendingPathComponent("递归测试.NCM")
+    let sampleType = URL(fileURLWithPath: files[1]).pathExtension.uppercased()
+    let nested = child.appendingPathComponent("递归测试." + sampleType)
     try FileManager.default.copyItem(at: URL(fileURLWithPath: files[1]), to: nested)
     try Data("歌词".utf8).write(to: child.appendingPathComponent("递归测试.lrc"))
     try Data().write(to: testTree.appendingPathComponent(".忽略.ncm"))
@@ -1384,7 +1410,8 @@ struct DesktopApp: App {
            missing.statuses != [.ready, .coverPending] {
             throw NoticeError(message: "待补封面的曲目没有先显示可导出标签。")
         }
-        if let fixture = Bundle.main.url(forResource: "author-avatar", withExtension: "png") {
+        if first.info?.coverEditable == true,
+           let fixture = Bundle.main.url(forResource: "author-avatar", withExtension: "png") {
             let original = library.artworkRequest(for: first, pixels: 480)
             await library.setCover(fixture, for: first.id)
             guard let changed = library.tracks.first, let request = library.artworkRequest(for: changed, pixels: 480),
