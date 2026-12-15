@@ -30,6 +30,8 @@ Mac 应用图标由 `workbench/macos/make-icon.swift` 绘制并随构建打包�
 
 在 Finder 中右键 NCM 或已识别的 QQ 音乐文件，选「打开方式 → 音乐解密转换」可导入队列。本应用声明为候选打开程序。系统已发送的文件在后端就绪后处理，重复文件按来源路径去重。
 
+统一的 Mac／Linux 命令及结构化结果参见 [hjs-music CLI](cli/README.md)。配套 [音乐转换 Skill](../skills/hjs-music-convert-zh-cn/SKILL.md) 描述单首和批量任务流程。两者与桌面工作台共用本机解包和媒体校验。
+
 ## 输入格式与原编码导出
 
 | 输入 | 当前处理范围 |

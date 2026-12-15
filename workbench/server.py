@@ -1,11 +1,9 @@
 """仅监听本机的音乐试听与导出工作台。"""
 
 import argparse
-import hashlib
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-import math
 from pathlib import Path
 import re
 import shutil
@@ -17,83 +15,18 @@ from urllib.parse import parse_qs, quote, urlsplit
 from uuid import uuid4
 import zipfile
 
+from media_core import (COVER_EDITABLE, audio_hash, command, decode, describe, input_kind,
+                        pictures_of, probe, sha256, tags_of, verify_media)
+
 
 UI = Path(__file__).with_name("index.html")
-INPUTS = json.loads(Path(__file__).with_name("formats.json").read_text())
 MAX_MUSIC = 512 * 1024 * 1024
 MAX_COVER = 16 * 1024 * 1024
 MEDIA_TYPES = {
     ".mp3": "audio/mpeg", ".flac": "audio/flac", ".ogg": "audio/ogg",
     ".m4a": "audio/mp4", ".mp4": "video/mp4",
 }
-COVER_EDITABLE = {".mp3", ".flac"}
 IMAGE_TYPES = {"jpeg": ("image/jpeg", "mjpeg"), "png": ("image/png", "png")}
-
-
-def command(*args):
-    result = subprocess.run(args, capture_output=True, timeout=180, check=True)
-    return result.stdout
-
-
-def probe(path):
-    return json.loads(command("ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", str(path)))
-
-
-def audio_hash(path, codec):
-    return command("ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", str(path),
-                   "-map", "0:a:0", "-c:a", codec, "-f", "streamhash", "-")
-
-
-def sha256(path):
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
-def music_file(directory):
-    outputs = sorted(path for path in directory.iterdir() if path.suffix in COVER_EDITABLE)
-    if len(outputs) != 1:
-        raise ValueError("解包器未生成可播放的 MP3 或 FLAC。请确认输入格式。")
-    return outputs[0]
-
-
-def audio_streams(report):
-    return [stream for stream in report["streams"] if stream["codec_type"] == "audio"]
-
-
-def tags_of(report):
-    # Vorbis and Opus carry comments on the audio stream. MP3 and FLAC
-    # commonly expose them at the container level.
-    first_audio = next(iter(audio_streams(report)), {})
-    tags = {key.lower(): value for key, value in first_audio.get("tags", {}).items()}
-    tags.update({key.lower(): value for key, value in report["format"].get("tags", {}).items()})
-    return tags
-
-
-def qq_output_extension(report):
-    containers = set(report["format"]["format_name"].split(","))
-    if "mov" in containers:
-        has_video = any(stream["codec_type"] == "video" and not stream.get("disposition", {}).get("attached_pic")
-                        for stream in report["streams"])
-        return ".mp4" if has_video else ".m4a"
-    for extension in (".mp3", ".flac", ".ogg"):
-        if extension[1:] in containers:
-            return extension
-    raise ValueError("已识别 QQ 音乐封包，但其中的媒体格式暂不支持导出。")
-
-
-def duration_of(report):
-    try:
-        seconds = float(report["format"].get("duration"))
-    except (TypeError, ValueError):
-        return None
-    return seconds if math.isfinite(seconds) and seconds > 0 else None
-
-
-def pictures_of(report):
-    return [part for part in report["streams"] if part.get("disposition", {}).get("attached_pic")]
 
 
 def picture_type(data):
@@ -217,23 +150,6 @@ class Handler(BaseHTTPRequestHandler):
                 target.write(data)
                 remaining -= len(data)
 
-    def decode_qq(self, directory, source):
-        decoded = directory / "decoded.bin"
-        with decoded.open("wb") as target:
-            result = subprocess.run([self.server.qq_engine, str(source)], stdout=target,
-                                    stderr=subprocess.PIPE, timeout=180)
-        if result.returncode:
-            # The engine's diagnostics are static and never include a key.
-            reason = result.stderr.decode("utf-8", "replace").splitlines()
-            raise ValueError(reason[0] if reason else "QQ 音乐文件无法解包，请检查原文件。")
-        try:
-            report = probe(decoded)
-        except subprocess.CalledProcessError as error:
-            raise ValueError("无法识别解包后的 QQ 音乐。文件可能已损坏，或需要外部曲目密钥。") from error
-        media = decoded.with_suffix(qq_output_extension(report))
-        decoded.rename(media)
-        return media, report
-
     def preview_file(self, directory, media):
         if media.suffix not in {".ogg", ".m4a", ".mp4"}:
             return media
@@ -353,11 +269,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def add_track(self, supplied_name):
         filename = Path(supplied_name)
-        extension = filename.suffix.lower().lstrip(".")
         only_name = name_only(filename.stem, "source") + filename.suffix
-        ncm = extension in INPUTS["ncm"]
-        if not ncm and extension not in INPUTS["qq"]:
-            raise ValueError("当前支持网易云 NCM 与 QQ 音乐 QMC、MFLAC、MGG、MMP4、TKM。")
+        kind = input_kind(filename)
+        ncm = kind == "ncm"
         if not ncm and not self.server.qq_engine:
             raise ValueError("当前工作台缺少 QQ 音乐解码器。请使用带解码器的应用包。")
         identifier = uuid4().hex
@@ -366,15 +280,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             source = directory / ("source.ncm" if ncm else "source.qq")
             self.receive_music(source, ncm)
-            if ncm:
-                command(self.server.engine, "-o", str(directory), str(source))
-                media = music_file(directory)
-                result = probe(media)
-            else:
-                media, result = self.decode_qq(directory, source)
-            audio = audio_streams(result)
-            if not audio or (ncm and (len(audio) != 1 or audio[0]["codec_name"] != media.suffix[1:])):
-                raise ValueError("没有找到可播放的音频轨道。")
+            engine = self.server.engine if ncm else self.server.qq_engine
+            media, result = decode(source, directory, kind, engine)
             pictures = pictures_of(result)
             if pictures:
                 if pictures[0]["codec_name"] in {"mjpeg", "png"}:
@@ -386,11 +293,7 @@ class Handler(BaseHTTPRequestHandler):
                 picture_type(data)
                 (directory / "embedded-cover").write_bytes(data)
             report = {"id": identifier, "source_name": only_name, "source_file": source.name, "media": media.name,
-                      "format": media.suffix[1:], "tags": tags_of(result), "media_sha256": sha256(media),
-                      "source_sha256": sha256(source), "cover": bool(pictures),
-                      "cover_editable": media.suffix in COVER_EDITABLE,
-                      "sample_rate": audio[0].get("sample_rate"), "channels": audio[0]["channels"],
-                      "duration": duration_of(result)}
+                      "media_sha256": sha256(media), "source_sha256": sha256(source), **describe(media, result)}
             (directory / "report.json").write_text(json.dumps(report, ensure_ascii=False))
             self.json_response(201, report)
         except Exception:
@@ -413,10 +316,7 @@ class Handler(BaseHTTPRequestHandler):
                 stage_cover(picture, self.read_exact(self.request_size(MAX_COVER)))
                 with_cover(media, picture, output)
             else:
-                audio_hash(media, "pcm_s32le")
-                if media.suffix == ".mp4":
-                    command("ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", str(media),
-                            "-map", "0:v", "-map", "0:a", "-f", "null", "-")
+                verify_media(media)
                 shutil.copyfile(media, output)
             report["cover_pending"] = not report["cover"] and not changed
             report["output_sha256"] = sha256(output)

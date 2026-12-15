@@ -17,7 +17,7 @@ cp "$1" "$app/Contents/Resources/ncmdump"
 upstream=$(cd -- "$(dirname -- "$1")" && pwd)
 if [[ -f "$upstream/LICENSE.txt" ]]; then cp "$upstream/LICENSE.txt" "$app/Contents/Resources/"; fi
 if [[ -d "$upstream/licenses" ]]; then cp -R "$upstream/licenses" "$app/Contents/Resources/"; fi
-cp "$source_dir/../server.py" "$source_dir/../index.html" "$source_dir/../formats.json" "$resources/"
+cp "$source_dir/../server.py" "$source_dir/../media_core.py" "$source_dir/../index.html" "$source_dir/../formats.json" "$resources/"
 (
   cd "$source_dir/../qmc"
   go mod download golang.org/x/crypto

@@ -3,7 +3,7 @@ title: 变更记录
 description: 记录工作台代码、交付入口与设备执行状态。
 category: development
 created: 2026-12-15 04:22:40 CST (UTC+8)
-updated: 2026-12-16 00:32:48 CST (UTC+8)
+updated: 2026-12-16 00:56:34 CST (UTC+8)
 ---
 
 # 变更记录
@@ -17,3 +17,4 @@ updated: 2026-12-16 00:32:48 CST (UTC+8)
 | 2026-12-15 05:03:51 CST (UTC+8) | fix | 0.1.5 统一导出状态顺序，队列与详情默认 2:1，目录选择从记住的目录或当前源目录开始，应用包加入网易云和 QQ 音乐查询词。 | `workbench/macos/` | 否，本地 Mac 构建。 |
 | 2026-12-15 05:10:00 CST (UTC+8) | feat | 0.1.6 改名音乐解密转换，注册为 NCM 的候选打开应用，系统打开的文件进入现有队列。 | `workbench/macos/` | 否，本地 Mac 构建。 |
 | 2026-12-16 00:32:48 CST (UTC+8) | feat | 0.1.7 预览版加入 QQ 音乐内嵌密钥和旧版文件处理、Finder 关联及多格式原编码导出，通过回环隔离验收。 | `workbench/` | 本地 Mac 构建。 |
+| 2026-12-16 00:56:34 CST (UTC+8) | feat | 发布统一音乐解密 CLI 0.1.0 与跨助手 Skill，支持单项检查、批量预演、原编码导出及原件归档。 | `workbench/cli/`、`skills/` | Mac 与两种 Linux 架构离线验收。 |

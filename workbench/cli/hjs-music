@@ -1,0 +1,15 @@
+#!/usr/bin/env python3
+from pathlib import Path
+import runpy
+import sys
+
+sys.dont_write_bytecode = True
+base = Path(__file__).resolve().parent
+for directory in (base.parent, base.parent / "lib"):
+    entry = directory / "music_cli.py"
+    if entry.is_file():
+        sys.path.insert(0, str(directory))
+        runpy.run_path(str(entry), run_name="__main__")
+        break
+else:
+    sys.exit("找不到音乐 CLI 的运行文件，请重新安装。")
